@@ -4,8 +4,9 @@ mod network;
 
 use commands::identity::{create_local_identity, get_local_identity};
 use commands::network::{
-    get_discovered_peers, get_network_node_status, start_local_network_discovery,
-    start_network_node, stop_local_network_discovery, stop_network_node,
+    connect_to_peer, disconnect_from_peer, get_connected_peers, get_discovered_peers,
+    get_network_node_status, start_local_network_discovery, start_network_node,
+    stop_local_network_discovery, stop_network_node,
 };
 use commands::system::get_app_runtime_info;
 use network::node::NetworkManager;
@@ -25,6 +26,9 @@ pub fn run() {
             start_local_network_discovery,
             stop_local_network_discovery,
             get_discovered_peers,
+            connect_to_peer,
+            disconnect_from_peer,
+            get_connected_peers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

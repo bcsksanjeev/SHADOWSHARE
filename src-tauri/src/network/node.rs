@@ -1,9 +1,15 @@
+use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use libp2p::{noise, tcp, yamux, Multiaddr, SwarmBuilder};
-use tokio::sync::{oneshot, Mutex};
+use libp2p::{
+    Multiaddr, PeerId, SwarmBuilder, noise,
+    swarm::dial_opts::{DialOpts, PeerCondition},
+    tcp, yamux,
+};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::identity::manager::IdentityService;
@@ -11,15 +17,29 @@ use crate::identity::storage::SecretStore;
 
 use super::behaviour::ShadowBehaviour;
 use super::error::NetworkError;
-use super::events::{handle_swarm_event, RuntimeTelemetry};
+use super::events::{RuntimeTelemetry, current_epoch_ms, handle_swarm_event};
 use super::state::{
-    DiscoveredPeersSnapshot, DiscoveryState, ListenMode, NetworkNodeStatus, NodeLifecycleState,
+    ConnectedPeersSnapshot, DiscoveredPeersSnapshot, DiscoveryState, ListenMode, NetworkNodeStatus,
+    NodeLifecycleState, PeerConnectionState,
 };
 
 pub const DEFAULT_LOOPBACK_LISTEN_ADDR: &str = "/ip4/127.0.0.1/tcp/0";
 pub const DEFAULT_LAN_LISTEN_ADDR: &str = "/ip4/0.0.0.0/tcp/0";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+enum SwarmCommand {
+    DialPeer {
+        peer_id: PeerId,
+        addresses: Vec<Multiaddr>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    DisconnectPeer {
+        peer_id: PeerId,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
 
 struct NetworkInner {
     state: NodeLifecycleState,
@@ -29,6 +49,7 @@ struct NetworkInner {
     telemetry: Arc<StdMutex<RuntimeTelemetry>>,
     started_at: Option<Instant>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    command_tx: Option<mpsc::Sender<SwarmCommand>>,
     task_handle: Option<JoinHandle<()>>,
     last_error: Option<String>,
     discovery_error: Option<String>,
@@ -44,6 +65,7 @@ impl Default for NetworkInner {
             telemetry: Arc::new(StdMutex::new(RuntimeTelemetry::default())),
             started_at: None,
             shutdown_tx: None,
+            command_tx: None,
             task_handle: None,
             last_error: None,
             discovery_error: None,
@@ -62,7 +84,7 @@ impl Drop for NetworkInner {
     }
 }
 
-/// Manages the lifecycle of the local libp2p Swarm node and mDNS discovery.
+/// Manages the lifecycle of the local libp2p Swarm node, mDNS discovery, and peer connections.
 #[derive(Clone, Default)]
 pub struct NetworkManager {
     inner: Arc<Mutex<NetworkInner>>,
@@ -124,23 +146,21 @@ impl NetworkManager {
         // Clean up any existing Swarm (e.g., switching from Loopback to LocalNetwork) before starting.
         cleanup_handles(&mut guard).await;
 
-        let keypair = identity_service
-            .load_keypair_for_runtime()
-            .map_err(|err| {
-                let net_err = NetworkError::IdentityUnavailable(err);
-                guard.state = NodeLifecycleState::Error;
-                guard.listen_mode = None;
-                guard.discovery_state = if enable_mdns {
-                    DiscoveryState::Error
-                } else {
-                    DiscoveryState::Inactive
-                };
-                guard.last_error = Some(net_err.to_string());
-                if enable_mdns {
-                    guard.discovery_error = Some(net_err.to_string());
-                }
-                net_err.to_string()
-            })?;
+        let keypair = identity_service.load_keypair_for_runtime().map_err(|err| {
+            let net_err = NetworkError::IdentityUnavailable(err);
+            guard.state = NodeLifecycleState::Error;
+            guard.listen_mode = None;
+            guard.discovery_state = if enable_mdns {
+                DiscoveryState::Error
+            } else {
+                DiscoveryState::Inactive
+            };
+            guard.last_error = Some(net_err.to_string());
+            if enable_mdns {
+                guard.discovery_error = Some(net_err.to_string());
+            }
+            net_err.to_string()
+        })?;
 
         let local_peer_id = keypair.public().to_peer_id().to_string();
         let behaviour = ShadowBehaviour::new(keypair.public(), enable_mdns).map_err(|err| {
@@ -197,17 +217,80 @@ impl NetworkManager {
         let task_peer_id = local_peer_id.clone();
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (command_tx, mut command_rx) = mpsc::channel::<SwarmCommand>(32);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<String, String>>();
 
         let task_handle = tokio::spawn(async move {
             let mut ready_sender = Some(ready_tx);
+            let mut pending_dials: HashMap<PeerId, oneshot::Sender<Result<(), String>>> =
+                HashMap::new();
+
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
+                        for (_, tx) in pending_dials.drain() {
+                            let _ = tx.send(Err("Node stopped during connection attempt.".to_string()));
+                        }
                         break;
                     }
+                    Some(cmd) = command_rx.recv() => {
+                        match cmd {
+                            SwarmCommand::DialPeer { peer_id, addresses, reply } => {
+                                if swarm.is_connected(&peer_id) {
+                                    let _ = reply.send(Err(
+                                        NetworkError::DuplicateConnection("Peer is already connected.".to_string()).to_string()
+                                    ));
+                                    continue;
+                                }
+                                if pending_dials.contains_key(&peer_id) {
+                                    let _ = reply.send(Err(
+                                        NetworkError::DuplicateConnection("Connection attempt already in progress.".to_string()).to_string()
+                                    ));
+                                    continue;
+                                }
+
+                                let dial_opts = DialOpts::peer_id(peer_id)
+                                    .addresses(addresses)
+                                    .condition(PeerCondition::Disconnected)
+                                    .build();
+
+                                match swarm.dial(dial_opts) {
+                                    Ok(()) => {
+                                        pending_dials.insert(peer_id, reply);
+                                    }
+                                    Err(err) => {
+                                        let msg = super::events::format_dial_error(&err, Some(&peer_id));
+                                        if let Ok(mut t) = task_telemetry.lock() {
+                                            t.record_connection_failed(&peer_id.to_string(), msg.clone(), current_epoch_ms());
+                                        }
+                                        let _ = reply.send(Err(msg));
+                                    }
+                                }
+                            }
+                            SwarmCommand::DisconnectPeer { peer_id, reply } => {
+                                if !swarm.is_connected(&peer_id) {
+                                    let _ = reply.send(Err("Peer is not currently connected.".to_string()));
+                                    continue;
+                                }
+                                match swarm.disconnect_peer_id(peer_id) {
+                                    Ok(()) => {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(()) => {
+                                        let _ = reply.send(Err("Failed to disconnect peer.".to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     event = swarm.select_next_some() => {
-                        handle_swarm_event(event, &task_peer_id, &task_telemetry, &mut ready_sender);
+                        handle_swarm_event(
+                            event,
+                            &task_peer_id,
+                            &task_telemetry,
+                            &mut ready_sender,
+                            &mut pending_dials,
+                        );
                     }
                 }
             }
@@ -226,6 +309,7 @@ impl NetworkManager {
                 guard.telemetry = telemetry;
                 guard.started_at = Some(Instant::now());
                 guard.shutdown_tx = Some(shutdown_tx);
+                guard.command_tx = Some(command_tx);
                 guard.task_handle = Some(task_handle);
                 guard.last_error = None;
                 guard.discovery_error = None;
@@ -273,8 +357,147 @@ impl NetworkManager {
         }
     }
 
+    /// Initiates an authenticated Noise connection to a discovered peer using its
+    /// backend-tracked discovered LAN multiaddresses.
+    pub async fn connect_to_peer(&self, peer_id_str: &str) -> Result<NetworkNodeStatus, String> {
+        let target_peer = PeerId::from_str(peer_id_str)
+            .map_err(|e| NetworkError::InvalidPeerId(e.to_string()).to_string())?;
+
+        let (command_tx, telemetry, addresses) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            if guard.local_peer_id.as_deref() == Some(peer_id_str) {
+                return Err(NetworkError::SelfConnectionNotAllowed.to_string());
+            }
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+
+            let addresses = {
+                let mut t = guard
+                    .telemetry
+                    .lock()
+                    .map_err(|_| "Telemetry lock poisoned.".to_string())?;
+
+                if t.active_connections.contains_key(peer_id_str) {
+                    return Err(NetworkError::DuplicateConnection(
+                        "Peer is already connected.".to_string(),
+                    )
+                    .to_string());
+                }
+                if t.connection_states
+                    .get(peer_id_str)
+                    .is_some_and(|s| s.state == PeerConnectionState::Connecting)
+                {
+                    return Err(NetworkError::DuplicateConnection(
+                        "Connection attempt already in progress for this peer.".to_string(),
+                    )
+                    .to_string());
+                }
+
+                let discovered = t.discovered_peers.get(peer_id_str).ok_or_else(|| {
+                    NetworkError::PeerNotDiscovered(peer_id_str.to_string()).to_string()
+                })?;
+
+                let parsed_addrs: Vec<Multiaddr> = discovered
+                    .addresses
+                    .iter()
+                    .filter_map(|raw| raw.parse::<Multiaddr>().ok())
+                    .collect();
+
+                if parsed_addrs.is_empty() {
+                    return Err(
+                        NetworkError::PeerNotDiscovered(peer_id_str.to_string()).to_string()
+                    );
+                }
+
+                t.mark_connecting(
+                    peer_id_str,
+                    Some(parsed_addrs[0].to_string()),
+                    current_epoch_ms(),
+                );
+                parsed_addrs
+            };
+
+            (command_tx, Arc::clone(&guard.telemetry), addresses)
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(SwarmCommand::DialPeer {
+                peer_id: target_peer,
+                addresses,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| NetworkError::NodeNotRunning.to_string())?;
+
+        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(self.status().await),
+            Ok(Ok(Err(err_msg))) => {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.record_connection_failed(peer_id_str, err_msg.clone(), current_epoch_ms());
+                }
+                Err(err_msg)
+            }
+            Ok(Err(_)) | Err(_) => {
+                let timeout_msg = "Timed out waiting for Noise handshake with peer.".to_string();
+                if let Ok(mut t) = telemetry.lock() {
+                    t.record_connection_failed(
+                        peer_id_str,
+                        timeout_msg.clone(),
+                        current_epoch_ms(),
+                    );
+                }
+                Err(timeout_msg)
+            }
+        }
+    }
+
+    /// Disconnects an active peer connection cleanly.
+    pub async fn disconnect_from_peer(
+        &self,
+        peer_id_str: &str,
+    ) -> Result<NetworkNodeStatus, String> {
+        let target_peer = PeerId::from_str(peer_id_str)
+            .map_err(|e| NetworkError::InvalidPeerId(e.to_string()).to_string())?;
+
+        let command_tx = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(SwarmCommand::DisconnectPeer {
+                peer_id: target_peer,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| NetworkError::NodeNotRunning.to_string())?;
+
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, reply_rx).await {
+            Ok(Ok(Ok(()))) => {
+                // Allow the Swarm loop a brief tick to process ConnectionClosed if immediate.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(self.status().await)
+            }
+            Ok(Ok(Err(err_msg))) => Err(err_msg),
+            Ok(Err(_)) | Err(_) => Err("Timed out waiting for peer disconnect.".to_string()),
+        }
+    }
+
     /// Gracefully stops the Swarm event loop and cleans up the background task.
-    /// Clears listening addresses and discovered peers. Idempotent.
+    /// Clears listening addresses, discovered peers, and active connections. Idempotent.
     pub async fn stop(&self) -> NetworkNodeStatus {
         let mut guard = self.inner.lock().await;
         cleanup_handles(&mut guard).await;
@@ -286,13 +509,14 @@ impl NetworkManager {
         if let Ok(mut telemetry) = guard.telemetry.lock() {
             telemetry.listening_addresses.clear();
             telemetry.discovered_peers.clear();
-            telemetry.connected_peers = 0;
+            telemetry.active_connections.clear();
+            telemetry.connection_states.clear();
             telemetry.discovery_error = None;
         }
         build_status_snapshot(&guard)
     }
 
-    /// Returns a snapshot of the current node lifecycle, listening, and discovery state.
+    /// Returns a snapshot of the current node lifecycle, listening, discovery, and connection state.
     pub async fn status(&self) -> NetworkNodeStatus {
         let mut guard = self.inner.lock().await;
         if guard.state == NodeLifecycleState::Running {
@@ -303,12 +527,12 @@ impl NetworkManager {
             if finished {
                 guard.state = NodeLifecycleState::Error;
                 guard.listen_mode = None;
+                guard.command_tx = None;
                 if guard.discovery_state == DiscoveryState::Active {
                     guard.discovery_state = DiscoveryState::Error;
                 }
                 if guard.last_error.is_none() {
-                    guard.last_error =
-                        Some("Networking task exited unexpectedly.".to_string());
+                    guard.last_error = Some("Networking task exited unexpectedly.".to_string());
                 }
                 guard.started_at = None;
             }
@@ -316,7 +540,7 @@ impl NetworkManager {
         build_status_snapshot(&guard)
     }
 
-    /// Returns the currently discovered peers and discovery status.
+    /// Returns the currently discovered mDNS peers and discovery status.
     pub async fn discovered_peers_snapshot(&self) -> DiscoveredPeersSnapshot {
         let status = self.status().await;
         DiscoveredPeersSnapshot {
@@ -324,6 +548,25 @@ impl NetworkManager {
             discovery_state: status.discovery_state,
             discovered_peers: status.discovered_peers,
             discovery_error: status.discovery_error,
+        }
+    }
+
+    /// Returns the currently connected peers and connection attempt states.
+    pub async fn connected_peers_snapshot(&self) -> ConnectedPeersSnapshot {
+        let status = self.status().await;
+        ConnectedPeersSnapshot {
+            local_peer_id: status.local_peer_id,
+            connected_peers: status.connected_peer_details,
+            connection_states: status.peer_connection_states,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inject_discovered_peer_for_test(&self, peer_id: PeerId, addr: Multiaddr) {
+        let guard = self.inner.lock().await;
+        let local = guard.local_peer_id.clone();
+        if let Ok(mut t) = guard.telemetry.lock() {
+            t.record_discovered_peers(vec![(peer_id, addr)], local.as_deref(), current_epoch_ms());
         }
     }
 
@@ -338,12 +581,16 @@ impl NetworkManager {
 }
 
 async fn cleanup_handles(guard: &mut NetworkInner) {
+    guard.command_tx = None;
     if let Some(tx) = guard.shutdown_tx.take() {
         let _ = tx.send(());
     }
     if let Some(handle) = guard.task_handle.take() {
         let abort_handle = handle.abort_handle();
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await.is_err() {
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, handle)
+            .await
+            .is_err()
+        {
             abort_handle.abort();
         }
     }
@@ -357,9 +604,26 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
         .unwrap_or_default();
     let discovered_peers = telemetry
         .as_ref()
-        .map(|t| t.discovered_peers.values().cloned().collect::<Vec<_>>())
+        .map(|t| {
+            t.discovered_peers
+                .values()
+                .map(|p| {
+                    let mut cloned = p.clone();
+                    cloned.is_connected = t.active_connections.contains_key(&p.peer_id);
+                    cloned
+                })
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
-    let connected_peers = telemetry.as_ref().map(|t| t.connected_peers).unwrap_or(0);
+    let connected_peer_details = telemetry
+        .as_ref()
+        .map(|t| t.connected_peer_details())
+        .unwrap_or_default();
+    let peer_connection_states = telemetry
+        .as_ref()
+        .map(|t| t.connection_states.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let connected_peers = connected_peer_details.len();
     let telemetry_err = telemetry.as_ref().and_then(|t| t.last_error.clone());
     let telemetry_disc_err = telemetry.as_ref().and_then(|t| t.discovery_error.clone());
 
@@ -381,6 +645,8 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
         discovery_error: guard.discovery_error.clone().or(telemetry_disc_err),
         discovered_peers,
         connected_peers,
+        connected_peer_details,
+        peer_connection_states,
         transport: "TCP".to_string(),
         security: "Noise".to_string(),
         multiplexer: "Yamux".to_string(),
@@ -447,7 +713,10 @@ mod tests {
         assert_eq!(status.state, NodeLifecycleState::Running);
         assert_eq!(status.listen_mode, Some(ListenMode::Loopback));
         assert_eq!(status.discovery_state, DiscoveryState::Inactive);
-        assert_eq!(status.local_peer_id.as_deref(), Some(expected_peer_id.as_str()));
+        assert_eq!(
+            status.local_peer_id.as_deref(),
+            Some(expected_peer_id.as_str())
+        );
         assert!(status.is_listening);
         assert!(!status.listening_addresses.is_empty());
         assert!(status.listening_addresses[0].starts_with("/ip4/127.0.0.1/tcp/"));
@@ -475,10 +744,18 @@ mod tests {
         assert_eq!(status.state, NodeLifecycleState::Running);
         assert_eq!(status.listen_mode, Some(ListenMode::LocalNetwork));
         assert_eq!(status.discovery_state, DiscoveryState::Active);
-        assert_eq!(status.local_peer_id.as_deref(), Some(expected_peer_id.as_str()));
+        assert_eq!(
+            status.local_peer_id.as_deref(),
+            Some(expected_peer_id.as_str())
+        );
         assert!(status.is_listening);
         assert!(!status.listening_addresses.is_empty());
-        assert!(status.listening_addresses.iter().all(|a| !a.ends_with("/tcp/0")));
+        assert!(
+            status
+                .listening_addresses
+                .iter()
+                .all(|a| !a.ends_with("/tcp/0"))
+        );
 
         let stopped = manager.stop().await;
         assert_eq!(stopped.state, NodeLifecycleState::Stopped);
@@ -527,7 +804,10 @@ mod tests {
             .expect("upgrade to local network discovery");
         assert_eq!(lan.listen_mode, Some(ListenMode::LocalNetwork));
         assert_eq!(lan.discovery_state, DiscoveryState::Active);
-        assert_eq!(lan.local_peer_id.as_deref(), Some(expected_peer_id.as_str()));
+        assert_eq!(
+            lan.local_peer_id.as_deref(),
+            Some(expected_peer_id.as_str())
+        );
         assert!(manager.has_active_task().await);
 
         manager.stop().await;
@@ -629,7 +909,7 @@ mod tests {
             .start_with_identity(&identity_service, &occupied_multiaddr)
             .await
             .expect_err("occupied port must fail cleanly");
-        assert!(err.contains("Failed to bind loopback listener"));
+        assert!(err.contains("Failed to bind listener"));
         assert!(!manager.has_active_task().await);
 
         let status = manager.status().await;
@@ -637,5 +917,178 @@ mod tests {
         assert!(status.last_error.is_some());
 
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn self_connection_is_rejected() {
+        let (identity_service, local_peer_id) = create_test_identity();
+        let manager = NetworkManager::new();
+        manager
+            .start_with_identity(&identity_service, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("start succeeds");
+
+        let err = manager
+            .connect_to_peer(&local_peer_id)
+            .await
+            .expect_err("self-connection must be rejected");
+        assert!(err.contains("Cannot connect to the local node itself"));
+
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_undiscovered_peer_and_failed_dial_sets_failed_state() {
+        let (identity_service, _) = create_test_identity();
+        let manager = NetworkManager::new();
+        manager
+            .start_with_identity(&identity_service, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("start succeeds");
+
+        let unknown_peer = PeerId::random();
+        let err = manager
+            .connect_to_peer(&unknown_peer.to_string())
+            .await
+            .expect_err("undiscovered peer must fail");
+        assert!(err.contains("No discovered LAN address available"));
+
+        // Inject an unreachable loopback port (bind & drop immediately)
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let unreachable_addr: Multiaddr =
+            format!("/ip4/127.0.0.1/tcp/{closed_port}").parse().unwrap();
+        manager
+            .inject_discovered_peer_for_test(unknown_peer, unreachable_addr)
+            .await;
+
+        let dial_err = manager
+            .connect_to_peer(&unknown_peer.to_string())
+            .await
+            .expect_err("dial to closed port must fail");
+        assert!(!dial_err.is_empty());
+
+        let snapshot = manager.connected_peers_snapshot().await;
+        assert!(snapshot.connected_peers.is_empty());
+        assert_eq!(
+            snapshot.connection_states[0].state,
+            PeerConnectionState::Failed
+        );
+
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn two_real_nodes_authenticate_via_noise_prevent_duplicates_and_disconnect() {
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("node A starts");
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("node B starts");
+
+        let peer_b = PeerId::from_str(&peer_b_str).unwrap();
+        let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
+
+        // Inject B's real listening address as discovered on A
+        node_a
+            .inject_discovered_peer_for_test(peer_b, addr_b.clone())
+            .await;
+
+        // Connect A -> B via real TCP + Noise + Yamux
+        let connected_status = node_a
+            .connect_to_peer(&peer_b_str)
+            .await
+            .expect("authenticated connection should succeed");
+        assert_eq!(connected_status.connected_peers, 1);
+        assert_eq!(connected_status.connected_peer_details.len(), 1);
+        assert_eq!(
+            connected_status.connected_peer_details[0].peer_id,
+            peer_b_str
+        );
+        assert_eq!(
+            connected_status.connected_peer_details[0].state,
+            PeerConnectionState::Connected
+        );
+
+        // Duplicate connection attempt must be prevented
+        let dup_err = node_a
+            .connect_to_peer(&peer_b_str)
+            .await
+            .expect_err("duplicate connection must be prevented");
+        assert!(dup_err.contains("already connected"));
+
+        // Node B's Swarm loop processes ConnectionEstablished asynchronously; poll briefly.
+        let mut status_b_after = node_b.status().await;
+        for _ in 0..20 {
+            if status_b_after.connected_peers == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            status_b_after = node_b.status().await;
+        }
+        assert_eq!(status_b_after.connected_peers, 1);
+        assert_eq!(status_b_after.connected_peer_details[0].peer_id, peer_a_str);
+
+        // Disconnect A -> B
+        let disconnected_status = node_a
+            .disconnect_from_peer(&peer_b_str)
+            .await
+            .expect("disconnect succeeds");
+        assert_eq!(disconnected_status.connected_peers, 0);
+        assert!(disconnected_status.connected_peer_details.is_empty());
+
+        // Stopping node cleans up everything
+        let stopped_a = node_a.stop().await;
+        assert_eq!(stopped_a.connected_peers, 0);
+        assert!(stopped_a.connected_peer_details.is_empty());
+        node_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn noise_rejects_mismatched_expected_peer_id() {
+        let (id_a, _) = create_test_identity();
+        let (id_b, _) = create_test_identity();
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("node A starts");
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .expect("node B starts");
+
+        // Spoof a wrong Peer ID pointing to Node B's real listening address
+        let wrong_peer = PeerId::random();
+        let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
+        node_a
+            .inject_discovered_peer_for_test(wrong_peer, addr_b)
+            .await;
+
+        let err = node_a
+            .connect_to_peer(&wrong_peer.to_string())
+            .await
+            .expect_err("Noise must reject mismatched Peer ID");
+        assert!(err.contains("Remote Noise identity mismatch"));
+
+        let snap = node_a.connected_peers_snapshot().await;
+        assert!(snap.connected_peers.is_empty());
+
+        node_a.stop().await;
+        node_b.stop().await;
     }
 }

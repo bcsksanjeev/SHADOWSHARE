@@ -55,8 +55,7 @@ pub fn parse_os_release(content: &str) -> LinuxDistroInfo {
         }
     }
 
-    let is_pop_os = id.eq_ignore_ascii_case("pop")
-        || name.to_ascii_lowercase().contains("pop!_os");
+    let is_pop_os = id.eq_ignore_ascii_case("pop") || name.to_ascii_lowercase().contains("pop!_os");
 
     LinuxDistroInfo {
         id,
@@ -154,8 +153,16 @@ UBUNTU_CODENAME=noble
             None,
             false
         ));
-        assert!(has_dbus_session_from_env(None, Some("/run/user/1000"), true));
-        assert!(!has_dbus_session_from_env(None, Some("/run/user/1000"), false));
+        assert!(has_dbus_session_from_env(
+            None,
+            Some("/run/user/1000"),
+            true
+        ));
+        assert!(!has_dbus_session_from_env(
+            None,
+            Some("/run/user/1000"),
+            false
+        ));
         assert!(!has_dbus_session_from_env(Some(""), None, false));
     }
 }

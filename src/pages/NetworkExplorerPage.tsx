@@ -4,17 +4,24 @@ import { NetworkIcon } from "../components/common/Icons";
 import { StatusBadge } from "../components/common/StatusBadge";
 import type { PublicIdentityInfo } from "../types/identity";
 import type { NavSectionId } from "../types/navigation";
-import type { NetworkNodeStatus } from "../types/network";
+import type {
+  NetworkNodeStatus,
+  PeerConnectionAttemptInfo,
+  PeerConnectionState,
+} from "../types/network";
 
 interface NetworkExplorerPageProps {
   identityInfo: PublicIdentityInfo | null;
   nodeStatus: NetworkNodeStatus | null;
   networkActionBusy: boolean;
+  connectingPeerIds: Record<string, boolean>;
   networkError: string | null;
   onStartNode: () => void;
   onStopNode: () => void;
   onStartDiscovery: () => void;
   onStopDiscovery: () => void;
+  onConnectPeer: (peerId: string) => void;
+  onDisconnectPeer: (peerId: string) => void;
   onNavigate: (section: NavSectionId) => void;
 }
 
@@ -26,15 +33,39 @@ function formatTimestamp(ms: number): string {
   }
 }
 
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}m ${secs}s`;
+}
+
+function connectionTone(
+  state: PeerConnectionState,
+): "neutral" | "gold" | "purple" {
+  switch (state) {
+    case "Connected":
+      return "purple";
+    case "Connecting":
+    case "Failed":
+      return "gold";
+    default:
+      return "neutral";
+  }
+}
+
 export function NetworkExplorerPage({
   identityInfo,
   nodeStatus,
   networkActionBusy,
+  connectingPeerIds,
   networkError,
   onStartNode,
   onStopNode,
   onStartDiscovery,
   onStopDiscovery,
+  onConnectPeer,
+  onDisconnectPeer,
   onNavigate,
 }: NetworkExplorerPageProps) {
   const [copiedPeerId, setCopiedPeerId] = useState<string | null>(null);
@@ -44,9 +75,16 @@ export function NetworkExplorerPage({
   const discoveryActive = nodeStatus?.discoveryState === "Active";
   const identityReady = Boolean(identityInfo?.created);
   const discoveredPeers = nodeStatus?.discoveredPeers ?? [];
+  const connectedPeers = nodeStatus?.connectedPeerDetails ?? [];
+  const connectionStates = nodeStatus?.peerConnectionStates ?? [];
   const connectedCount = nodeStatus?.connectedPeers ?? 0;
   const activeError =
     networkError ?? nodeStatus?.discoveryError ?? nodeStatus?.lastError ?? null;
+
+  const stateByPeer = new Map<string, PeerConnectionAttemptInfo>();
+  for (const item of connectionStates) {
+    stateByPeer.set(item.peerId, item);
+  }
 
   const handleCopyPeerId = async (peerId: string) => {
     try {
@@ -66,11 +104,19 @@ export function NetworkExplorerPage({
             <h2 className="card-title">Local Network Node &amp; mDNS Discovery</h2>
             <p className="card-description">
               Explicitly enable Local Network mode (`/ip4/0.0.0.0/tcp/0`) to
-              discover compatible SHADOWSHARE peers on the same LAN via mDNS.
+              discover compatible SHADOWSHARE peers and establish authenticated
+              Noise connections.
             </p>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
             {discoveryActive ? (
               <button
                 type="button"
@@ -149,7 +195,7 @@ export function NetworkExplorerPage({
           />
           <StatusBadge
             label={`Peers Connected: ${connectedCount}`}
-            tone="neutral"
+            tone={connectedCount > 0 ? "purple" : "neutral"}
           />
         </div>
 
@@ -191,11 +237,10 @@ export function NetworkExplorerPage({
           }}
         >
           <p className="card-description" style={{ marginTop: 0 }}>
-            <strong>Scope &amp; Firewall Notice:</strong> mDNS discovery works
-            only on local multicast-capable networks without a central server.
-            Operating-system firewalls (Windows Defender Firewall or Linux
-            UFW/firewalld) may need to permit local-network traffic for
-            SHADOWSHARE. Discovered peers are not automatically connected.
+            <strong>Scope &amp; Security:</strong> mDNS discovery works only on
+            local multicast-capable networks. Connections authenticate remote
+            Ed25519 Peer IDs over Noise + Yamux. File transfers are not active
+            in Stage 2.4.
           </p>
         </div>
 
@@ -273,10 +318,128 @@ export function NetworkExplorerPage({
       <section className="card">
         <div className="card-header">
           <div>
+            <h2 className="card-title">Connected Peers (Authenticated)</h2>
+            <p className="card-description">
+              Active TCP + Noise + Yamux sessions verified against each remote
+              peer&apos;s Ed25519 Peer ID.
+            </p>
+          </div>
+          <StatusBadge
+            label={`${connectedPeers.length} Connected`}
+            tone={connectedPeers.length > 0 ? "purple" : "neutral"}
+          />
+        </div>
+
+        {connectedPeers.length === 0 ? (
+          <EmptyState
+            icon={<NetworkIcon />}
+            title="No peers connected"
+            description="Select a discovered peer below and click Connect to establish an authenticated Noise session."
+          />
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {connectedPeers.map((peer) => {
+              const isBusy = Boolean(connectingPeerIds[peer.peerId]);
+              return (
+                <div
+                  key={peer.peerId}
+                  style={{
+                    padding: "14px 16px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--purple-border)",
+                    backgroundColor: "var(--bg-elevated)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
+                    >
+                      <StatusBadge label="Connected" tone="purple" />
+                      <span
+                        className="card-description"
+                        style={{ marginTop: 0 }}
+                      >
+                        Duration: {formatDuration(peer.durationSeconds)} •{" "}
+                        {peer.connectionIds.length} link(s)
+                      </span>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => handleCopyPeerId(peer.peerId)}
+                      >
+                        {copiedPeerId === peer.peerId
+                          ? "Copied"
+                          : "Copy Peer ID"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => onDisconnectPeer(peer.peerId)}
+                        disabled={isBusy}
+                      >
+                        {isBusy ? "Disconnecting..." : "Disconnect"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="info-list">
+                    <div className="info-row">
+                      <span className="info-key">Remote Peer ID</span>
+                      <span
+                        className="info-value"
+                        style={{
+                          userSelect: "text",
+                          wordBreak: "break-all",
+                          textAlign: "right",
+                        }}
+                      >
+                        {peer.peerId}
+                      </span>
+                    </div>
+                    <div className="info-row">
+                      <span className="info-key">Remote LAN Address</span>
+                      <span
+                        className="info-value"
+                        style={{
+                          userSelect: "text",
+                          wordBreak: "break-all",
+                          textAlign: "right",
+                        }}
+                      >
+                        {peer.address}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-header">
+          <div>
             <h2 className="card-title">Discovered Peers (Local Network)</h2>
             <p className="card-description">
               SHADOWSHARE installations advertising via mDNS on your LAN. A
-              discovered peer is not automatically connected.
+              discovered peer is not connected until you click Connect.
             </p>
           </div>
           <StatusBadge
@@ -297,82 +460,136 @@ export function NetworkExplorerPage({
           />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {discoveredPeers.map((peer) => (
-              <div
-                key={peer.peerId}
-                style={{
-                  padding: "14px 16px",
-                  borderRadius: "var(--radius-sm)",
-                  border: "1px solid var(--border-default)",
-                  backgroundColor: "var(--bg-elevated)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
+            {discoveredPeers.map((peer) => {
+              const attempt = stateByPeer.get(peer.peerId);
+              const isLocallyConnecting = Boolean(connectingPeerIds[peer.peerId]);
+              const effectiveState: PeerConnectionState = peer.isConnected
+                ? "Connected"
+                : isLocallyConnecting
+                  ? "Connecting"
+                  : attempt?.state ?? "Disconnected";
+              const peerError =
+                effectiveState === "Failed" ? attempt?.lastError : null;
+
+              return (
                 <div
+                  key={peer.peerId}
                   style={{
+                    padding: "14px 16px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-default)",
+                    backgroundColor: "var(--bg-elevated)",
                     display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
+                    flexDirection: "column",
+                    gap: 10,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <StatusBadge
-                      label={
-                        peer.isConnected
-                          ? "Connected"
-                          : "Discovered • Not Connected"
-                      }
-                      tone={peer.isConnected ? "purple" : "gold"}
-                    />
-                    <span className="card-description" style={{ marginTop: 0 }}>
-                      Last seen: {formatTimestamp(peer.lastDiscoveredAtMs)}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    style={{ padding: "5px 10px", fontSize: 12 }}
-                    onClick={() => handleCopyPeerId(peer.peerId)}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                    }}
                   >
-                    {copiedPeerId === peer.peerId ? "Copied" : "Copy Peer ID"}
-                  </button>
-                </div>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
+                    >
+                      <StatusBadge
+                        label={effectiveState}
+                        tone={connectionTone(effectiveState)}
+                      />
+                      <span
+                        className="card-description"
+                        style={{ marginTop: 0 }}
+                      >
+                        Last seen: {formatTimestamp(peer.lastDiscoveredAtMs)}
+                      </span>
+                    </div>
 
-                <div className="info-list">
-                  <div className="info-row">
-                    <span className="info-key">Peer ID</span>
-                    <span
-                      className="info-value"
-                      style={{
-                        userSelect: "text",
-                        wordBreak: "break-all",
-                        textAlign: "right",
-                      }}
-                    >
-                      {peer.peerId}
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => handleCopyPeerId(peer.peerId)}
+                      >
+                        {copiedPeerId === peer.peerId
+                          ? "Copied"
+                          : "Copy Peer ID"}
+                      </button>
+
+                      {effectiveState === "Connected" ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: "5px 12px", fontSize: 12 }}
+                          onClick={() => onDisconnectPeer(peer.peerId)}
+                          disabled={isLocallyConnecting}
+                        >
+                          Disconnect
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "5px 12px", fontSize: 12 }}
+                          onClick={() => onConnectPeer(peer.peerId)}
+                          disabled={
+                            !isRunning ||
+                            effectiveState === "Connecting" ||
+                            peer.addresses.length === 0
+                          }
+                        >
+                          {effectiveState === "Connecting"
+                            ? "Connecting..."
+                            : "Connect"}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="info-row">
-                    <span className="info-key">Local Network Address</span>
-                    <span
-                      className="info-value"
-                      style={{
-                        userSelect: "text",
-                        wordBreak: "break-all",
-                        textAlign: "right",
-                      }}
+
+                  {peerError ? (
+                    <p
+                      className="card-description"
+                      style={{ color: "#e5989b", marginTop: 0 }}
                     >
-                      {peer.addresses.join(" • ")}
-                    </span>
+                      {peerError}
+                    </p>
+                  ) : null}
+
+                  <div className="info-list">
+                    <div className="info-row">
+                      <span className="info-key">Peer ID</span>
+                      <span
+                        className="info-value"
+                        style={{
+                          userSelect: "text",
+                          wordBreak: "break-all",
+                          textAlign: "right",
+                        }}
+                      >
+                        {peer.peerId}
+                      </span>
+                    </div>
+                    <div className="info-row">
+                      <span className="info-key">Local Network Address</span>
+                      <span
+                        className="info-value"
+                        style={{
+                          userSelect: "text",
+                          wordBreak: "break-all",
+                          textAlign: "right",
+                        }}
+                      >
+                        {peer.addresses.join(" • ")}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

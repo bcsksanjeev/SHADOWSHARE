@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  ConnectedPeersSnapshot,
   DiscoveredPeersSnapshot,
   NetworkNodeStatus,
 } from "../types/network";
@@ -40,4 +41,23 @@ export async function stopLocalNetworkDiscovery(): Promise<NetworkNodeStatus> {
 export async function getDiscoveredPeers(): Promise<DiscoveredPeersSnapshot> {
   ensureTauriRuntime();
   return invoke<DiscoveredPeersSnapshot>("get_discovered_peers");
+}
+
+export async function connectToPeer(
+  peerId: string,
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("connect_to_peer", { peerId });
+}
+
+export async function disconnectFromPeer(
+  peerId: string,
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("disconnect_from_peer", { peerId });
+}
+
+export async function getConnectedPeers(): Promise<ConnectedPeersSnapshot> {
+  ensureTauriRuntime();
+  return invoke<ConnectedPeersSnapshot>("get_connected_peers");
 }

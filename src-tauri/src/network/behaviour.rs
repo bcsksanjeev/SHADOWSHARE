@@ -1,4 +1,4 @@
-use libp2p::{identify, mdns, ping, swarm::behaviour::toggle::Toggle, swarm::NetworkBehaviour};
+use libp2p::{identify, mdns, ping, swarm::NetworkBehaviour, swarm::behaviour::toggle::Toggle};
 use libp2p_identity::PublicKey;
 
 /// Core libp2p network behaviour for SHADOWSHARE Stage 2.3.

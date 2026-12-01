@@ -1,6 +1,11 @@
 export type NodeLifecycleState = "Stopped" | "Running" | "Error";
 export type ListenMode = "Loopback" | "LocalNetwork";
 export type DiscoveryState = "Inactive" | "Active" | "Error";
+export type PeerConnectionState =
+  | "Disconnected"
+  | "Connecting"
+  | "Connected"
+  | "Failed";
 
 export interface DiscoveredPeerInfo {
   peerId: string;
@@ -10,11 +15,34 @@ export interface DiscoveredPeerInfo {
   isConnected: boolean;
 }
 
+export interface ConnectedPeerInfo {
+  peerId: string;
+  address: string;
+  connectionIds: string[];
+  connectedAtMs: number;
+  durationSeconds: number;
+  state: PeerConnectionState;
+}
+
+export interface PeerConnectionAttemptInfo {
+  peerId: string;
+  address: string | null;
+  state: PeerConnectionState;
+  lastError: string | null;
+  updatedAtMs: number;
+}
+
 export interface DiscoveredPeersSnapshot {
   localPeerId: string | null;
   discoveryState: DiscoveryState;
   discoveredPeers: DiscoveredPeerInfo[];
   discoveryError: string | null;
+}
+
+export interface ConnectedPeersSnapshot {
+  localPeerId: string | null;
+  connectedPeers: ConnectedPeerInfo[];
+  connectionStates: PeerConnectionAttemptInfo[];
 }
 
 export interface NetworkNodeStatus {
@@ -27,6 +55,8 @@ export interface NetworkNodeStatus {
   discoveryError: string | null;
   discoveredPeers: DiscoveredPeerInfo[];
   connectedPeers: number;
+  connectedPeerDetails: ConnectedPeerInfo[];
+  peerConnectionStates: PeerConnectionAttemptInfo[];
   transport: string;
   security: string;
   multiplexer: string;

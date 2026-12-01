@@ -193,6 +193,9 @@ mod tests {
             account: "ephemeral_probe".to_string(),
         };
         let result = store.load_keypair_bytes();
-        assert!(matches!(result, Ok(None) | Ok(Some(_)) | Err(StorageError::ReadFailed(_))));
+        assert!(matches!(
+            result,
+            Ok(None) | Ok(Some(_)) | Err(StorageError::ReadFailed(_))
+        ));
     }
 }

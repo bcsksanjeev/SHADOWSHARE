@@ -8,6 +8,8 @@ import { SendFilesPage } from "./pages/SendFilesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { getLocalIdentity } from "./services/identityService";
 import {
+  connectToPeer,
+  disconnectFromPeer,
   getNetworkNodeStatus,
   startLocalNetworkDiscovery,
   startNetworkNode,
@@ -29,6 +31,9 @@ export function App() {
   );
   const [nodeStatus, setNodeStatus] = useState<NetworkNodeStatus | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
+  const [connectingPeerIds, setConnectingPeerIds] = useState<
+    Record<string, boolean>
+  >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -71,7 +76,7 @@ export function App() {
     };
   }, []);
 
-  // Poll uptime, listening addresses, and discovered peers while the node is running.
+  // Poll uptime, listening addresses, discovered peers, and connection durations while running.
   useEffect(() => {
     if (nodeStatus?.state !== "Running") return;
 
@@ -148,6 +153,46 @@ export function App() {
     }
   }, []);
 
+  const handleConnectPeer = useCallback(async (peerId: string) => {
+    setConnectingPeerIds((prev) => ({ ...prev, [peerId]: true }));
+    setNetworkError(null);
+    try {
+      const status = await connectToPeer(peerId);
+      setNodeStatus(status);
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+      try {
+        const latest = await getNetworkNodeStatus();
+        setNodeStatus(latest);
+      } catch {
+        // Ignore secondary status fetch error
+      }
+    } finally {
+      setConnectingPeerIds((prev) => {
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
+    }
+  }, []);
+
+  const handleDisconnectPeer = useCallback(async (peerId: string) => {
+    setConnectingPeerIds((prev) => ({ ...prev, [peerId]: true }));
+    setNetworkError(null);
+    try {
+      const status = await disconnectFromPeer(peerId);
+      setNodeStatus(status);
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingPeerIds((prev) => {
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
+    }
+  }, []);
+
   const renderSection = () => {
     switch (activeSection) {
       case "dashboard":
@@ -176,11 +221,14 @@ export function App() {
             identityInfo={identityInfo}
             nodeStatus={nodeStatus}
             networkActionBusy={networkActionBusy}
+            connectingPeerIds={connectingPeerIds}
             networkError={networkError}
             onStartNode={handleStartNode}
             onStopNode={handleStopNode}
             onStartDiscovery={handleStartDiscovery}
             onStopDiscovery={handleStopDiscovery}
+            onConnectPeer={handleConnectPeer}
+            onDisconnectPeer={handleDisconnectPeer}
             onNavigate={setActiveSection}
           />
         );

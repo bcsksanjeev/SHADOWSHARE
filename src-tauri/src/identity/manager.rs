@@ -303,9 +303,8 @@ mod tests {
 
     #[test]
     fn independent_installations_generate_distinct_compatible_peer_ids() {
-        let win_service = IdentityService::new(MockSecretStore::with_backend(
-            "Windows Credential Manager",
-        ));
+        let win_service =
+            IdentityService::new(MockSecretStore::with_backend("Windows Credential Manager"));
         let linux_service =
             IdentityService::new(MockSecretStore::with_backend("Linux Secret Service"));
 
@@ -315,7 +314,10 @@ mod tests {
         assert_ne!(win_id.peer_id, linux_id.peer_id);
         assert_eq!(win_id.identity_type, "libp2p-Ed25519");
         assert_eq!(linux_id.identity_type, "libp2p-Ed25519");
-        assert_eq!(win_id.storage_status, "Windows Credential Manager (Secured)");
+        assert_eq!(
+            win_id.storage_status,
+            "Windows Credential Manager (Secured)"
+        );
         assert_eq!(linux_id.storage_status, "Linux Secret Service (Secured)");
 
         // Both PeerIds parse identically via libp2p-identity
