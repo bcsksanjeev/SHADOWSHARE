@@ -47,11 +47,18 @@ function connectionTone(
     case "Connected":
       return "purple";
     case "Connecting":
+    case "PendingApproval":
+    case "Rejected":
     case "Failed":
       return "gold";
     default:
       return "neutral";
   }
+}
+
+function connectionLabel(state: PeerConnectionState): string {
+  if (state === "PendingApproval") return "Pending Approval";
+  return state;
 }
 
 export function NetworkExplorerPage({
@@ -469,7 +476,9 @@ export function NetworkExplorerPage({
                   ? "Connecting"
                   : attempt?.state ?? "Disconnected";
               const peerError =
-                effectiveState === "Failed" ? attempt?.lastError : null;
+                effectiveState === "Failed" || effectiveState === "Rejected"
+                  ? attempt?.lastError
+                  : null;
 
               return (
                 <div
@@ -497,7 +506,7 @@ export function NetworkExplorerPage({
                       style={{ display: "flex", alignItems: "center", gap: 8 }}
                     >
                       <StatusBadge
-                        label={effectiveState}
+                        label={connectionLabel(effectiveState)}
                         tone={connectionTone(effectiveState)}
                       />
                       <span
@@ -539,12 +548,15 @@ export function NetworkExplorerPage({
                           disabled={
                             !isRunning ||
                             effectiveState === "Connecting" ||
+                            effectiveState === "PendingApproval" ||
                             peer.addresses.length === 0
                           }
                         >
                           {effectiveState === "Connecting"
                             ? "Connecting..."
-                            : "Connect"}
+                            : effectiveState === "PendingApproval"
+                              ? "Awaiting Approval..."
+                              : "Connect"}
                         </button>
                       )}
                     </div>

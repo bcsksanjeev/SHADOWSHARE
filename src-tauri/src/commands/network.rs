@@ -3,7 +3,9 @@ use tauri::State;
 use crate::identity::manager::IdentityService;
 use crate::identity::storage::default_secret_store;
 use crate::network::node::{DEFAULT_LOOPBACK_LISTEN_ADDR, NetworkManager};
-use crate::network::state::{ConnectedPeersSnapshot, DiscoveredPeersSnapshot, NetworkNodeStatus};
+use crate::network::state::{
+    ConnectedPeersSnapshot, DiscoveredPeersSnapshot, NetworkNodeStatus, PendingRequestsSnapshot,
+};
 
 /// Starts the local libp2p node on loopback (`/ip4/127.0.0.1/tcp/0`)
 /// using the existing persistent Ed25519 identity from the OS secure keyring.
@@ -25,7 +27,7 @@ pub async fn stop_network_node(
     Ok(network.stop().await)
 }
 
-/// Returns the current lifecycle, listening, discovery, and connection status of the local node.
+/// Returns the current lifecycle, listening, discovery, approval, and connection status.
 #[tauri::command]
 pub async fn get_network_node_status(
     network: State<'_, NetworkManager>,
@@ -61,8 +63,8 @@ pub async fn get_discovered_peers(
     Ok(network.discovered_peers_snapshot().await)
 }
 
-/// Dials a discovered peer using its backend-tracked LAN multiaddresses
-/// and authenticates its remote Peer ID via libp2p Noise.
+/// Dials a discovered peer using its backend-tracked LAN multiaddresses,
+/// authenticates via Noise, and waits for remote user approval.
 #[tauri::command]
 pub async fn connect_to_peer(
     peer_id: String,
@@ -71,7 +73,7 @@ pub async fn connect_to_peer(
     network.connect_to_peer(&peer_id).await
 }
 
-/// Disconnects an active authenticated peer connection.
+/// Disconnects an active approved peer connection.
 #[tauri::command]
 pub async fn disconnect_from_peer(
     peer_id: String,
@@ -80,10 +82,36 @@ pub async fn disconnect_from_peer(
     network.disconnect_from_peer(&peer_id).await
 }
 
-/// Returns currently connected peers and connection attempt states.
+/// Returns currently approved connected peers and connection attempt states.
 #[tauri::command]
 pub async fn get_connected_peers(
     network: State<'_, NetworkManager>,
 ) -> Result<ConnectedPeersSnapshot, String> {
     Ok(network.connected_peers_snapshot().await)
+}
+
+/// Returns incoming Noise-authenticated connection requests awaiting user approval.
+#[tauri::command]
+pub async fn get_pending_connection_requests(
+    network: State<'_, NetworkManager>,
+) -> Result<PendingRequestsSnapshot, String> {
+    Ok(network.pending_requests_snapshot().await)
+}
+
+/// Accepts an incoming connection request and promotes the peer to Connected.
+#[tauri::command]
+pub async fn accept_connection_request(
+    request_id: String,
+    network: State<'_, NetworkManager>,
+) -> Result<NetworkNodeStatus, String> {
+    network.accept_connection_request(&request_id).await
+}
+
+/// Rejects an incoming connection request and closes the pending connection.
+#[tauri::command]
+pub async fn reject_connection_request(
+    request_id: String,
+    network: State<'_, NetworkManager>,
+) -> Result<NetworkNodeStatus, String> {
+    network.reject_connection_request(&request_id).await
 }

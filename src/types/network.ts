@@ -4,7 +4,9 @@ export type DiscoveryState = "Inactive" | "Active" | "Error";
 export type PeerConnectionState =
   | "Disconnected"
   | "Connecting"
+  | "PendingApproval"
   | "Connected"
+  | "Rejected"
   | "Failed";
 
 export interface DiscoveredPeerInfo {
@@ -32,6 +34,17 @@ export interface PeerConnectionAttemptInfo {
   updatedAtMs: number;
 }
 
+export interface PendingConnectionRequest {
+  requestId: string;
+  peerId: string;
+  connectionId: string;
+  remoteAddress: string;
+  authenticationStatus: string;
+  receivedAtMs: number;
+  expiresAtMs: number;
+  remainingSeconds: number;
+}
+
 export interface DiscoveredPeersSnapshot {
   localPeerId: string | null;
   discoveryState: DiscoveryState;
@@ -43,6 +56,11 @@ export interface ConnectedPeersSnapshot {
   localPeerId: string | null;
   connectedPeers: ConnectedPeerInfo[];
   connectionStates: PeerConnectionAttemptInfo[];
+}
+
+export interface PendingRequestsSnapshot {
+  localPeerId: string | null;
+  pendingRequests: PendingConnectionRequest[];
 }
 
 export interface NetworkNodeStatus {
@@ -57,6 +75,7 @@ export interface NetworkNodeStatus {
   connectedPeers: number;
   connectedPeerDetails: ConnectedPeerInfo[];
   peerConnectionStates: PeerConnectionAttemptInfo[];
+  pendingConnectionRequests: PendingConnectionRequest[];
   transport: string;
   security: string;
   multiplexer: string;

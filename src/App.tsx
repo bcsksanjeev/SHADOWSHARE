@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "./components/layout/AppShell";
+import { ConnectionApprovalModal } from "./components/network/ConnectionApprovalModal";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DownloadsPage } from "./pages/DownloadsPage";
 import { NetworkExplorerPage } from "./pages/NetworkExplorerPage";
@@ -8,9 +9,11 @@ import { SendFilesPage } from "./pages/SendFilesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { getLocalIdentity } from "./services/identityService";
 import {
+  acceptConnectionRequest,
   connectToPeer,
   disconnectFromPeer,
   getNetworkNodeStatus,
+  rejectConnectionRequest,
   startLocalNetworkDiscovery,
   startNetworkNode,
   stopLocalNetworkDiscovery,
@@ -31,10 +34,12 @@ export function App() {
   );
   const [nodeStatus, setNodeStatus] = useState<NetworkNodeStatus | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
   const [connectingPeerIds, setConnectingPeerIds] = useState<
     Record<string, boolean>
   >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const notifiedRequestIds = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let mounted = true;
@@ -76,7 +81,7 @@ export function App() {
     };
   }, []);
 
-  // Poll uptime, listening addresses, discovered peers, and connection durations while running.
+  // Poll uptime, listening addresses, discovered peers, pending approvals, and durations while running.
   useEffect(() => {
     if (nodeStatus?.state !== "Running") return;
 
@@ -84,10 +89,30 @@ export function App() {
       getNetworkNodeStatus()
         .then((status) => setNodeStatus(status))
         .catch(() => {});
-    }, 2000);
+    }, 1000);
 
     return () => window.clearInterval(timer);
   }, [nodeStatus?.state]);
+
+  // Show an unobtrusive desktop notification when an incoming approval arrives in the background.
+  useEffect(() => {
+    const pending = nodeStatus?.pendingConnectionRequests ?? [];
+    for (const req of pending) {
+      if (notifiedRequestIds.current.has(req.requestId)) continue;
+      notifiedRequestIds.current.add(req.requestId);
+
+      if (
+        typeof document !== "undefined" &&
+        document.hidden &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        new Notification("SHADOWSHARE — Incoming Peer Request", {
+          body: `Peer ${req.peerId.slice(0, 16)}... requests connection approval.`,
+        });
+      }
+    }
+  }, [nodeStatus?.pendingConnectionRequests]);
 
   const handleStartNode = useCallback(async () => {
     setNetworkActionBusy(true);
@@ -193,6 +218,34 @@ export function App() {
     }
   }, []);
 
+  const handleAcceptRequest = useCallback(async (requestId: string) => {
+    setApprovalBusy(true);
+    setNetworkError(null);
+    try {
+      const status = await acceptConnectionRequest(requestId);
+      setNodeStatus(status);
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApprovalBusy(false);
+    }
+  }, []);
+
+  const handleRejectRequest = useCallback(async (requestId: string) => {
+    setApprovalBusy(true);
+    setNetworkError(null);
+    try {
+      const status = await rejectConnectionRequest(requestId);
+      setNodeStatus(status);
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApprovalBusy(false);
+    }
+  }, []);
+
+  const activePendingRequest = nodeStatus?.pendingConnectionRequests[0] ?? null;
+
   const renderSection = () => {
     switch (activeSection) {
       case "dashboard":
@@ -252,6 +305,14 @@ export function App() {
       nodeStatus={nodeStatus}
     >
       {renderSection()}
+      {activePendingRequest ? (
+        <ConnectionApprovalModal
+          request={activePendingRequest}
+          busy={approvalBusy}
+          onAccept={handleAcceptRequest}
+          onReject={handleRejectRequest}
+        />
+      ) : null}
     </AppShell>
   );
 }

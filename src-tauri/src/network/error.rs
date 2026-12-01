@@ -11,6 +11,8 @@ pub enum NetworkError {
     SelfConnectionNotAllowed,
     PeerNotDiscovered(String),
     DuplicateConnection(String),
+    ApprovalRequestNotFound(String),
+    UnauthorizedPeer(String),
 }
 
 impl fmt::Display for NetworkError {
@@ -35,6 +37,13 @@ impl fmt::Display for NetworkError {
                 "No discovered LAN address available for peer {peer_id} (peer may have expired)."
             ),
             Self::DuplicateConnection(msg) => write!(f, "{msg}"),
+            Self::ApprovalRequestNotFound(id) => {
+                write!(f, "Connection request '{id}' was not found or has expired.")
+            }
+            Self::UnauthorizedPeer(peer_id) => write!(
+                f,
+                "Peer {peer_id} is not approved for application-level operations."
+            ),
         }
     }
 }

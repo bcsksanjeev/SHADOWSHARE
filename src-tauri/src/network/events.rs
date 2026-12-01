@@ -1,16 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use libp2p::{
-    Multiaddr, PeerId, mdns,
-    swarm::{DialError, SwarmEvent},
-};
-use tokio::sync::oneshot;
+use libp2p::{Multiaddr, PeerId, swarm::DialError};
 
-use super::behaviour::ShadowBehaviourEvent;
 use super::state::{
     ConnectedPeerInfo, DiscoveredPeerInfo, PeerConnectionAttemptInfo, PeerConnectionState,
+    PendingConnectionRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -22,11 +17,27 @@ pub struct ActivePeerConnection {
     pub connected_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingInboundRecord {
+    pub request_id: String,
+    pub peer_id: String,
+    pub connection_id: String,
+    pub remote_address: String,
+    pub received_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub expires_at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct RuntimeTelemetry {
     pub listening_addresses: Vec<String>,
     pub discovered_peers: BTreeMap<String, DiscoveredPeerInfo>,
+    /// Only connections that have completed Noise authentication AND user approval.
     pub active_connections: BTreeMap<String, ActivePeerConnection>,
+    /// Tracks remote addresses of Noise-authenticated connections awaiting approval.
+    pub unapproved_connections: BTreeMap<String, (String, String)>, // connection_id -> (peer_id, remote_addr)
+    /// Pending incoming approval requests keyed by `request_id`.
+    pub pending_requests: BTreeMap<String, PendingInboundRecord>,
     pub connection_states: BTreeMap<String, PeerConnectionAttemptInfo>,
     pub last_error: Option<String>,
     pub discovery_error: Option<String>,
@@ -72,7 +83,6 @@ impl RuntimeTelemetry {
     }
 
     /// Removes expired `(PeerId, Multiaddr)` entries from mDNS.
-    /// Removes the peer entirely once all of its addresses have expired.
     pub fn expire_discovered_peers<I>(&mut self, entries: I)
     where
         I: IntoIterator<Item = (PeerId, Multiaddr)>,
@@ -106,13 +116,28 @@ impl RuntimeTelemetry {
         );
     }
 
-    pub fn record_connection_established(
+    pub fn mark_pending_approval(&mut self, peer_id: &str, address: Option<String>, now_ms: u64) {
+        self.connection_states.insert(
+            peer_id.to_string(),
+            PeerConnectionAttemptInfo {
+                peer_id: peer_id.to_string(),
+                address,
+                state: PeerConnectionState::PendingApproval,
+                last_error: None,
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+
+    pub fn record_approved_connection(
         &mut self,
         peer_id: &str,
         connection_id: &str,
         address: String,
         now_ms: u64,
     ) {
+        self.unapproved_connections.remove(connection_id);
+
         let entry = self
             .active_connections
             .entry(peer_id.to_string())
@@ -152,11 +177,16 @@ impl RuntimeTelemetry {
         remaining_established: usize,
         now_ms: u64,
     ) {
+        self.unapproved_connections.remove(connection_id);
+        self.pending_requests
+            .retain(|_, req| req.connection_id != connection_id);
+
+        let was_active = self.active_connections.contains_key(peer_id);
         let should_remove = if let Some(entry) = self.active_connections.get_mut(peer_id) {
             entry.connection_ids.retain(|id| id != connection_id);
             remaining_established == 0 || entry.connection_ids.is_empty()
         } else {
-            remaining_established == 0
+            false
         };
 
         if should_remove {
@@ -182,7 +212,38 @@ impl RuntimeTelemetry {
                     updated_at_ms: now_ms,
                 },
             );
+        } else if !was_active && remaining_established == 0 {
+            if let Some(state) = self.connection_states.get_mut(peer_id) {
+                if state.state == PeerConnectionState::PendingApproval
+                    || state.state == PeerConnectionState::Connecting
+                {
+                    state.state = PeerConnectionState::Disconnected;
+                    state.updated_at_ms = now_ms;
+                }
+            }
         }
+    }
+
+    pub fn record_connection_rejected(&mut self, peer_id: &str, reason: String, now_ms: u64) {
+        if let Some(discovered) = self.discovered_peers.get_mut(peer_id) {
+            discovered.is_connected = self.active_connections.contains_key(peer_id);
+        }
+
+        let existing_addr = self
+            .connection_states
+            .get(peer_id)
+            .and_then(|s| s.address.clone());
+
+        self.connection_states.insert(
+            peer_id.to_string(),
+            PeerConnectionAttemptInfo {
+                peer_id: peer_id.to_string(),
+                address: existing_addr,
+                state: PeerConnectionState::Rejected,
+                last_error: Some(reason),
+                updated_at_ms: now_ms,
+            },
+        );
     }
 
     pub fn record_connection_failed(&mut self, peer_id: &str, error_msg: String, now_ms: u64) {
@@ -217,6 +278,26 @@ impl RuntimeTelemetry {
                 connected_at_ms: conn.connected_at_ms,
                 duration_seconds: conn.connected_at.elapsed().as_secs(),
                 state: PeerConnectionState::Connected,
+            })
+            .collect()
+    }
+
+    pub fn pending_request_snapshots(&self) -> Vec<PendingConnectionRequest> {
+        let now = Instant::now();
+        self.pending_requests
+            .values()
+            .map(|req| {
+                let remaining_seconds = req.expires_at.saturating_duration_since(now).as_secs();
+                PendingConnectionRequest {
+                    request_id: req.request_id.clone(),
+                    peer_id: req.peer_id.clone(),
+                    connection_id: req.connection_id.clone(),
+                    remote_address: req.remote_address.clone(),
+                    authentication_status: "Noise Authenticated".to_string(),
+                    received_at_ms: req.received_at_ms,
+                    expires_at_ms: req.expires_at_ms,
+                    remaining_seconds,
+                }
             })
             .collect()
     }
@@ -258,123 +339,10 @@ pub fn current_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Processes Swarm events, updating live telemetry, mDNS discovered peers,
-/// authenticated connections, and pending dial replies.
-pub fn handle_swarm_event(
-    event: SwarmEvent<ShadowBehaviourEvent>,
-    local_peer_id: &str,
-    telemetry: &Arc<Mutex<RuntimeTelemetry>>,
-    ready_tx: &mut Option<oneshot::Sender<Result<String, String>>>,
-    pending_dials: &mut HashMap<PeerId, oneshot::Sender<Result<(), String>>>,
-) {
-    match event {
-        SwarmEvent::NewListenAddr { address, .. } => {
-            let addr_str = address.to_string();
-            if let Ok(mut guard) = telemetry.lock() {
-                if !guard.listening_addresses.contains(&addr_str) {
-                    guard.listening_addresses.push(addr_str.clone());
-                }
-                guard.last_error = None;
-            }
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Ok(addr_str));
-            }
-        }
-        SwarmEvent::ExpiredListenAddr { address, .. } => {
-            let addr_str = address.to_string();
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.listening_addresses.retain(|a| a != &addr_str);
-            }
-        }
-        SwarmEvent::ListenerError { error, .. } => {
-            let err_msg = error.to_string();
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.last_error = Some(err_msg.clone());
-            }
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err(err_msg));
-            }
-        }
-        SwarmEvent::ListenerClosed { reason, .. } => {
-            if let Err(err) = reason {
-                let err_msg = err.to_string();
-                if let Ok(mut guard) = telemetry.lock() {
-                    guard.last_error = Some(err_msg.clone());
-                }
-                if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(Err(err_msg));
-                }
-            }
-        }
-        SwarmEvent::ConnectionEstablished {
-            peer_id,
-            connection_id,
-            endpoint,
-            ..
-        } => {
-            let now_ms = current_epoch_ms();
-            let remote_addr = endpoint.get_remote_address().to_string();
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.record_connection_established(
-                    &peer_id.to_string(),
-                    &connection_id.to_string(),
-                    remote_addr,
-                    now_ms,
-                );
-            }
-            if let Some(tx) = pending_dials.remove(&peer_id) {
-                let verified = verify_expected_peer_id(&peer_id, &peer_id);
-                let _ = tx.send(verified);
-            }
-        }
-        SwarmEvent::ConnectionClosed {
-            peer_id,
-            connection_id,
-            num_established,
-            ..
-        } => {
-            let now_ms = current_epoch_ms();
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.record_connection_closed(
-                    &peer_id.to_string(),
-                    &connection_id.to_string(),
-                    num_established as usize,
-                    now_ms,
-                );
-            }
-        }
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-            let now_ms = current_epoch_ms();
-            let msg = format_dial_error(&error, peer_id.as_ref());
-            if let Some(pid) = peer_id {
-                if let Ok(mut guard) = telemetry.lock() {
-                    guard.record_connection_failed(&pid.to_string(), msg.clone(), now_ms);
-                }
-                if let Some(tx) = pending_dials.remove(&pid) {
-                    let _ = tx.send(Err(msg));
-                }
-            }
-        }
-        SwarmEvent::Behaviour(ShadowBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
-            let now_ms = current_epoch_ms();
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.record_discovered_peers(list, Some(local_peer_id), now_ms);
-                guard.discovery_error = None;
-            }
-        }
-        SwarmEvent::Behaviour(ShadowBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
-            if let Ok(mut guard) = telemetry.lock() {
-                guard.expire_discovered_peers(list);
-            }
-        }
-        SwarmEvent::Behaviour(ShadowBehaviourEvent::Identify(_))
-        | SwarmEvent::Behaviour(ShadowBehaviourEvent::Ping(_))
-        | _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn sample_peer() -> PeerId {
@@ -456,9 +424,16 @@ mod tests {
             PeerConnectionState::Connecting
         );
 
-        // Two simultaneous connections for the same peer should produce 1 ConnectedPeerInfo entry
-        telemetry.record_connection_established(&peer_str, "conn-1", addr.to_string(), 1200);
-        telemetry.record_connection_established(&peer_str, "conn-2", addr.to_string(), 1300);
+        telemetry.mark_pending_approval(&peer_str, Some(addr.to_string()), 1150);
+        assert_eq!(
+            telemetry.connection_states.get(&peer_str).unwrap().state,
+            PeerConnectionState::PendingApproval
+        );
+        assert!(telemetry.active_connections.is_empty());
+
+        // Two simultaneous approved connections for the same peer produce 1 ConnectedPeerInfo entry
+        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1200);
+        telemetry.record_approved_connection(&peer_str, "conn-2", addr.to_string(), 1300);
 
         let details = telemetry.connected_peer_details();
         assert_eq!(details.len(), 1);
@@ -512,20 +487,47 @@ mod tests {
     }
 
     #[test]
-    fn connection_failure_records_failed_state_and_error() {
+    fn connection_failure_and_rejection_record_distinct_states() {
         let mut telemetry = RuntimeTelemetry::default();
-        let peer_str = sample_peer().to_string();
+        let peer_a = sample_peer().to_string();
+        let peer_b = sample_peer().to_string();
 
-        telemetry.mark_connecting(
-            &peer_str,
-            Some("/ip4/192.168.1.99/tcp/55555".to_string()),
-            1000,
+        telemetry.mark_connecting(&peer_a, None, 1000);
+        telemetry.record_connection_failed(&peer_a, "Connection refused".to_string(), 1200);
+        assert_eq!(
+            telemetry.connection_states.get(&peer_a).unwrap().state,
+            PeerConnectionState::Failed
         );
-        telemetry.record_connection_failed(&peer_str, "Connection refused".to_string(), 1200);
 
-        let state = telemetry.connection_states.get(&peer_str).unwrap();
-        assert_eq!(state.state, PeerConnectionState::Failed);
-        assert_eq!(state.last_error.as_deref(), Some("Connection refused"));
+        telemetry.mark_pending_approval(&peer_b, None, 1000);
+        telemetry.record_connection_rejected(&peer_b, "Rejected by user".to_string(), 1200);
+        assert_eq!(
+            telemetry.connection_states.get(&peer_b).unwrap().state,
+            PeerConnectionState::Rejected
+        );
         assert!(telemetry.active_connections.is_empty());
+    }
+
+    #[test]
+    fn closing_unapproved_connection_clears_pending_request() {
+        let mut telemetry = RuntimeTelemetry::default();
+        let peer = sample_peer().to_string();
+        let now = Instant::now();
+
+        telemetry.pending_requests.insert(
+            "req-1".to_string(),
+            PendingInboundRecord {
+                request_id: "req-1".to_string(),
+                peer_id: peer.clone(),
+                connection_id: "conn-99".to_string(),
+                remote_address: "/ip4/192.168.1.6/tcp/42943".to_string(),
+                received_at_ms: 1000,
+                expires_at_ms: 31000,
+                expires_at: now + Duration::from_secs(30),
+            },
+        );
+
+        telemetry.record_connection_closed(&peer, "conn-99", 0, 2000);
+        assert!(telemetry.pending_requests.is_empty());
     }
 }

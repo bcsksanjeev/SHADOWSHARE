@@ -3,6 +3,7 @@ import type {
   ConnectedPeersSnapshot,
   DiscoveredPeersSnapshot,
   NetworkNodeStatus,
+  PendingRequestsSnapshot,
 } from "../types/network";
 
 function ensureTauriRuntime(): void {
@@ -60,4 +61,23 @@ export async function disconnectFromPeer(
 export async function getConnectedPeers(): Promise<ConnectedPeersSnapshot> {
   ensureTauriRuntime();
   return invoke<ConnectedPeersSnapshot>("get_connected_peers");
+}
+
+export async function getPendingConnectionRequests(): Promise<PendingRequestsSnapshot> {
+  ensureTauriRuntime();
+  return invoke<PendingRequestsSnapshot>("get_pending_connection_requests");
+}
+
+export async function acceptConnectionRequest(
+  requestId: string,
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("accept_connection_request", { requestId });
+}
+
+export async function rejectConnectionRequest(
+  requestId: string,
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("reject_connection_request", { requestId });
 }

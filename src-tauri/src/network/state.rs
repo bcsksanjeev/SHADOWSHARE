@@ -24,7 +24,9 @@ pub enum DiscoveryState {
 pub enum PeerConnectionState {
     Disconnected,
     Connecting,
+    PendingApproval,
     Connected,
+    Rejected,
     Failed,
 }
 
@@ -40,7 +42,7 @@ pub struct DiscoveredPeerInfo {
     pub is_connected: bool,
 }
 
-/// Authenticated libp2p connection record for a remote peer.
+/// Approved and Noise-authenticated libp2p connection record for a remote peer.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedPeerInfo {
@@ -52,7 +54,7 @@ pub struct ConnectedPeerInfo {
     pub state: PeerConnectionState,
 }
 
-/// Tracks the lifecycle state of a peer connection attempt (Connecting / Connected / Disconnected / Failed).
+/// Tracks the lifecycle state of a peer connection attempt.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerConnectionAttemptInfo {
@@ -61,6 +63,20 @@ pub struct PeerConnectionAttemptInfo {
     pub state: PeerConnectionState,
     pub last_error: Option<String>,
     pub updated_at_ms: u64,
+}
+
+/// Incoming Noise-authenticated connection awaiting explicit user Accept/Reject.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConnectionRequest {
+    pub request_id: String,
+    pub peer_id: String,
+    pub connection_id: String,
+    pub remote_address: String,
+    pub authentication_status: String,
+    pub received_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub remaining_seconds: u64,
 }
 
 /// Snapshot returned by `get_discovered_peers`.
@@ -82,6 +98,14 @@ pub struct ConnectedPeersSnapshot {
     pub connection_states: Vec<PeerConnectionAttemptInfo>,
 }
 
+/// Snapshot returned by `get_pending_connection_requests`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRequestsSnapshot {
+    pub local_peer_id: Option<String>,
+    pub pending_requests: Vec<PendingConnectionRequest>,
+}
+
 /// Real-time status of the local libp2p node returned over Tauri IPC.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +121,7 @@ pub struct NetworkNodeStatus {
     pub connected_peers: usize,
     pub connected_peer_details: Vec<ConnectedPeerInfo>,
     pub peer_connection_states: Vec<PeerConnectionAttemptInfo>,
+    pub pending_connection_requests: Vec<PendingConnectionRequest>,
     pub transport: String,
     pub security: String,
     pub multiplexer: String,
