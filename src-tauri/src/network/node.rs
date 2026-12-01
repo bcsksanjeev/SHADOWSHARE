@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use super::events::{
     PendingInboundRecord, RuntimeTelemetry, current_epoch_ms, format_dial_error,
     verify_expected_peer_id,
 };
+use super::logging::ConnectionLifecycleLog;
 use super::state::{
     ConnectedPeersSnapshot, DiscoveredPeersSnapshot, DiscoveryState, ListenMode, NetworkNodeStatus,
     NodeLifecycleState, PeerConnectionState, PendingRequestsSnapshot,
@@ -65,6 +66,7 @@ struct PendingInboundChannel {
     remote_address: String,
     channel: ResponseChannel<ApprovalResponse>,
     expires_at: Instant,
+    expires_at_ms: u64,
 }
 
 struct PendingOutboundApproval {
@@ -87,6 +89,7 @@ struct NetworkInner {
     last_error: Option<String>,
     discovery_error: Option<String>,
     approval_timeout: Duration,
+    idle_connection_timeout: Duration,
 }
 
 impl Default for NetworkInner {
@@ -104,6 +107,7 @@ impl Default for NetworkInner {
             last_error: None,
             discovery_error: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            idle_connection_timeout: DEFAULT_APPROVAL_TIMEOUT + Duration::from_secs(15),
         }
     }
 }
@@ -132,9 +136,10 @@ impl NetworkManager {
     }
 
     #[cfg(test)]
-    pub fn with_approval_timeout(timeout: Duration) -> Self {
+    pub fn with_timeouts(approval_timeout: Duration, idle_connection_timeout: Duration) -> Self {
         let mut inner = NetworkInner::default();
-        inner.approval_timeout = timeout;
+        inner.approval_timeout = approval_timeout;
+        inner.idle_connection_timeout = idle_connection_timeout;
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
@@ -186,6 +191,25 @@ impl NetworkManager {
             }
         }
 
+        if guard.task_handle.is_some() {
+            if let Some(peer) = &guard.local_peer_id {
+                if let Ok(mut t) = guard.telemetry.lock() {
+                    t.push_lifecycle_log(ConnectionLifecycleLog {
+                        timestamp_ms: current_epoch_ms(),
+                        local_peer_id: peer.clone(),
+                        remote_peer_id: None,
+                        connection_id: None,
+                        event_type: "SwarmRestart".to_string(),
+                        connection_state: "Restarting".to_string(),
+                        request_id: None,
+                        approval_deadline_ms: None,
+                        reason: Some(format!("Switching node mode to {mode:?}")),
+                        initiator: Some("local".to_string()),
+                    });
+                }
+            }
+        }
+
         cleanup_handles(&mut guard).await;
 
         let keypair = identity_service.load_keypair_for_runtime().map_err(|err| {
@@ -205,16 +229,20 @@ impl NetworkManager {
         })?;
 
         let local_peer_id = keypair.public().to_peer_id().to_string();
-        let behaviour = ShadowBehaviour::new(keypair.public(), enable_mdns).map_err(|err| {
-            let net_err = NetworkError::SwarmInitFailed(err);
-            guard.state = NodeLifecycleState::Error;
-            if enable_mdns {
-                guard.discovery_state = DiscoveryState::Error;
-                guard.discovery_error = Some(net_err.to_string());
-            }
-            guard.last_error = Some(net_err.to_string());
-            net_err.to_string()
-        })?;
+        let approval_timeout = guard.approval_timeout;
+        let idle_timeout = guard.idle_connection_timeout;
+
+        let behaviour = ShadowBehaviour::new(keypair.public(), enable_mdns, approval_timeout)
+            .map_err(|err| {
+                let net_err = NetworkError::SwarmInitFailed(err);
+                guard.state = NodeLifecycleState::Error;
+                if enable_mdns {
+                    guard.discovery_state = DiscoveryState::Error;
+                    guard.discovery_error = Some(net_err.to_string());
+                }
+                guard.last_error = Some(net_err.to_string());
+                net_err.to_string()
+            })?;
 
         let parsed_addr: Multiaddr = listen_addr.parse().map_err(|err| {
             let net_err = NetworkError::InvalidListenAddress(format!("{err}"));
@@ -239,7 +267,9 @@ impl NetworkManager {
             })?
             .with_behaviour(|_| behaviour)
         {
-            Ok(builder) => builder.build(),
+            Ok(builder) => builder
+                .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(idle_timeout))
+                .build(),
             Err(infallible) => match infallible {},
         };
 
@@ -257,7 +287,6 @@ impl NetworkManager {
         let telemetry = Arc::new(StdMutex::new(RuntimeTelemetry::default()));
         let task_telemetry = Arc::clone(&telemetry);
         let task_peer_id = local_peer_id.clone();
-        let approval_timeout = guard.approval_timeout;
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let (command_tx, mut command_rx) = mpsc::channel::<SwarmCommand>(32);
@@ -338,8 +367,6 @@ impl NetworkManager {
     }
 
     /// Initiates an authenticated Noise dial and waits for the remote user's Accept/Reject.
-    /// Uses `DialOpts::allocate_new_port()` so Windows never collides with the active
-    /// wildcard LAN listener (os error 10048).
     pub async fn connect_to_peer(&self, peer_id_str: &str) -> Result<NetworkNodeStatus, String> {
         let target_peer = PeerId::from_str(peer_id_str)
             .map_err(|e| NetworkError::InvalidPeerId(e.to_string()).to_string())?;
@@ -409,7 +436,7 @@ impl NetworkManager {
                 command_tx,
                 Arc::clone(&guard.telemetry),
                 addresses,
-                DIAL_TIMEOUT + guard.approval_timeout + Duration::from_secs(2),
+                DIAL_TIMEOUT + guard.approval_timeout + Duration::from_secs(5),
             )
         };
 
@@ -443,7 +470,7 @@ impl NetworkManager {
                 Err(err_msg)
             }
             Ok(Err(_)) | Err(_) => {
-                let timeout_msg = "Timed out waiting for peer connection approval.".to_string();
+                let timeout_msg = "Approval response timed out.".to_string();
                 if let Ok(mut t) = telemetry.lock() {
                     t.record_connection_failed(
                         peer_id_str,
@@ -456,7 +483,6 @@ impl NetworkManager {
         }
     }
 
-    /// Accepts a pending Noise-authenticated incoming connection request.
     pub async fn accept_connection_request(
         &self,
         request_id: &str,
@@ -488,7 +514,6 @@ impl NetworkManager {
         }
     }
 
-    /// Rejects a pending incoming connection request and closes the pending connection.
     pub async fn reject_connection_request(
         &self,
         request_id: &str,
@@ -520,7 +545,6 @@ impl NetworkManager {
         }
     }
 
-    /// Disconnects an active approved peer connection cleanly.
     pub async fn disconnect_from_peer(
         &self,
         peer_id_str: &str,
@@ -550,7 +574,7 @@ impl NetworkManager {
 
         match tokio::time::timeout(SHUTDOWN_TIMEOUT, reply_rx).await {
             Ok(Ok(Ok(()))) => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 Ok(self.status().await)
             }
             Ok(Ok(Err(err_msg))) => Err(err_msg),
@@ -558,8 +582,6 @@ impl NetworkManager {
         }
     }
 
-    /// Security gate for future application-level operations:
-    /// refuses any peer that has not been explicitly approved and connected.
     #[allow(dead_code)]
     pub async fn ensure_peer_approved(&self, peer_id_str: &str) -> Result<(), String> {
         let guard = self.inner.lock().await;
@@ -577,9 +599,24 @@ impl NetworkManager {
         }
     }
 
-    /// Gracefully stops the Swarm event loop and cleans up the background task.
     pub async fn stop(&self) -> NetworkNodeStatus {
         let mut guard = self.inner.lock().await;
+        if let Some(peer) = &guard.local_peer_id {
+            if let Ok(mut t) = guard.telemetry.lock() {
+                t.push_lifecycle_log(ConnectionLifecycleLog {
+                    timestamp_ms: current_epoch_ms(),
+                    local_peer_id: peer.clone(),
+                    remote_peer_id: None,
+                    connection_id: None,
+                    event_type: "SwarmShutdown".to_string(),
+                    connection_state: "Stopped".to_string(),
+                    request_id: None,
+                    approval_deadline_ms: None,
+                    reason: Some("User stopped local libp2p node.".to_string()),
+                    initiator: Some("local".to_string()),
+                });
+            }
+        }
         cleanup_handles(&mut guard).await;
         guard.state = NodeLifecycleState::Stopped;
         guard.listen_mode = None;
@@ -682,6 +719,8 @@ async fn run_swarm_loop(
         HashMap::new();
     let mut pending_inbound_approvals: HashMap<String, PendingInboundChannel> = HashMap::new();
     let mut pending_closes: Vec<(ConnectionId, Instant)> = Vec::new();
+    let mut locally_closed_connections: HashSet<ConnectionId> = HashSet::new();
+    let mut locally_disconnected_peers: HashSet<PeerId> = HashSet::new();
     let mut next_request_seq: u64 = 1;
     let mut sweep_interval = tokio::time::interval(Duration::from_millis(100));
 
@@ -699,10 +738,10 @@ async fn run_swarm_loop(
             _ = sweep_interval.tick() => {
                 let now = Instant::now();
 
-                // Close connections whose Reject/TimedOut response has had 60ms to flush.
                 let mut still_waiting = Vec::new();
                 for (conn_id, close_at) in pending_closes.drain(..) {
                     if now >= close_at {
+                        locally_closed_connections.insert(conn_id);
                         let _ = swarm.close_connection(conn_id);
                     } else {
                         still_waiting.push((conn_id, close_at));
@@ -710,7 +749,6 @@ async fn run_swarm_loop(
                 }
                 pending_closes = still_waiting;
 
-                // Expire timed-out incoming approval requests.
                 let expired_ids: Vec<String> = pending_inbound_approvals
                     .iter()
                     .filter(|(_, item)| now >= item.expires_at)
@@ -725,14 +763,29 @@ async fn run_swarm_loop(
                             .send_response(expired.channel, ApprovalResponse::TimedOut);
 
                         let peer_str = expired.peer_id.to_string();
+                        let conn_str = expired.connection_id.to_string();
+                        let now_ms = current_epoch_ms();
+
                         if let Ok(mut t) = telemetry.lock() {
                             t.pending_requests.remove(&req_id);
-                            t.unapproved_connections.remove(&expired.connection_id.to_string());
+                            t.unapproved_connections.remove(&conn_str);
                             t.record_connection_failed(
                                 &peer_str,
-                                "Incoming connection approval timed out.".to_string(),
-                                current_epoch_ms(),
+                                "Approval request expired.".to_string(),
+                                now_ms,
                             );
+                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                timestamp_ms: now_ms,
+                                local_peer_id: local_peer_id.clone(),
+                                remote_peer_id: Some(peer_str),
+                                connection_id: Some(conn_str),
+                                event_type: "ApprovalTimedOut".to_string(),
+                                connection_state: "Failed".to_string(),
+                                request_id: Some(req_id),
+                                approval_deadline_ms: Some(expired.expires_at_ms),
+                                reason: Some("Approval request expired.".to_string()),
+                                initiator: Some("system".to_string()),
+                            });
                         }
                         pending_closes.push((expired.connection_id, now + Duration::from_millis(60)));
                     }
@@ -756,8 +809,21 @@ async fn run_swarm_loop(
                             continue;
                         }
 
-                        // CRITICAL WINDOWS FIX: `.allocate_new_port()` avoids `os error 10048`
-                        // when dialing while a wildcard LAN listener (`0.0.0.0:port`) is active.
+                        if let Ok(mut t) = telemetry.lock() {
+                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                timestamp_ms: current_epoch_ms(),
+                                local_peer_id: local_peer_id.clone(),
+                                remote_peer_id: Some(peer_id.to_string()),
+                                connection_id: None,
+                                event_type: "DialInitiated".to_string(),
+                                connection_state: "Connecting".to_string(),
+                                request_id: None,
+                                approval_deadline_ms: None,
+                                reason: addresses.first().map(|a| format!("Dialing {a}")),
+                                initiator: Some("local".to_string()),
+                            });
+                        }
+
                         let dial_opts = DialOpts::peer_id(peer_id)
                             .addresses(addresses)
                             .condition(PeerCondition::Disconnected)
@@ -770,8 +836,21 @@ async fn run_swarm_loop(
                             }
                             Err(err) => {
                                 let msg = format_dial_error(&err, Some(&peer_id));
+                                let now_ms = current_epoch_ms();
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.record_connection_failed(&peer_id.to_string(), msg.clone(), current_epoch_ms());
+                                    t.record_connection_failed(&peer_id.to_string(), msg.clone(), now_ms);
+                                    t.push_lifecycle_log(ConnectionLifecycleLog {
+                                        timestamp_ms: now_ms,
+                                        local_peer_id: local_peer_id.clone(),
+                                        remote_peer_id: Some(peer_id.to_string()),
+                                        connection_id: None,
+                                        event_type: "DialFailure".to_string(),
+                                        connection_state: "Failed".to_string(),
+                                        request_id: None,
+                                        approval_deadline_ms: None,
+                                        reason: Some(msg.clone()),
+                                        initiator: Some("local".to_string()),
+                                    });
                                 }
                                 let _ = reply.send(Err(msg));
                             }
@@ -794,7 +873,7 @@ async fn run_swarm_loop(
                             if let Ok(mut t) = telemetry.lock() {
                                 t.pending_requests.remove(&request_id);
                             }
-                            let _ = reply.send(Err("Connection request has expired.".to_string()));
+                            let _ = reply.send(Err("Approval request expired.".to_string()));
                             continue;
                         }
 
@@ -811,14 +890,32 @@ async fn run_swarm_loop(
                             continue;
                         }
 
+                        // Enable keepalive BEFORE recording active connection so Swarm cancels any idle timer.
+                        swarm.behaviour_mut().keepalive.set_approved(pending.peer_id, true);
+
+                        let now_ms = current_epoch_ms();
+                        let peer_str = pending.peer_id.to_string();
+                        let conn_str = pending.connection_id.to_string();
                         if let Ok(mut t) = telemetry.lock() {
                             t.pending_requests.remove(&request_id);
                             t.record_approved_connection(
-                                &pending.peer_id.to_string(),
-                                &pending.connection_id.to_string(),
+                                &peer_str,
+                                &conn_str,
                                 pending.remote_address,
-                                current_epoch_ms(),
+                                now_ms,
                             );
+                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                timestamp_ms: now_ms,
+                                local_peer_id: local_peer_id.clone(),
+                                remote_peer_id: Some(peer_str),
+                                connection_id: Some(conn_str),
+                                event_type: "ApprovalAccepted".to_string(),
+                                connection_state: "Connected".to_string(),
+                                request_id: Some(request_id),
+                                approval_deadline_ms: Some(pending.expires_at_ms),
+                                reason: Some("Approval response sent: Accepted".to_string()),
+                                initiator: Some("local".to_string()),
+                            });
                         }
                         let _ = reply.send(Ok(()));
                     }
@@ -833,33 +930,53 @@ async fn run_swarm_loop(
                         let _ = swarm.behaviour_mut().approval.send_response(
                             pending.channel,
                             ApprovalResponse::Rejected {
-                                reason: "Connection rejected by remote user.".to_string(),
+                                reason: "Remote peer rejected the request.".to_string(),
                             },
                         );
 
+                        swarm.behaviour_mut().keepalive.set_approved(pending.peer_id, false);
+
+                        let now_ms = current_epoch_ms();
+                        let peer_str = pending.peer_id.to_string();
+                        let conn_str = pending.connection_id.to_string();
                         if let Ok(mut t) = telemetry.lock() {
                             t.pending_requests.remove(&request_id);
-                            t.unapproved_connections.remove(&pending.connection_id.to_string());
+                            t.unapproved_connections.remove(&conn_str);
                             t.record_connection_rejected(
-                                &pending.peer_id.to_string(),
-                                "Connection rejected by user.".to_string(),
-                                current_epoch_ms(),
+                                &peer_str,
+                                "Connection rejected by local user.".to_string(),
+                                now_ms,
                             );
+                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                timestamp_ms: now_ms,
+                                local_peer_id: local_peer_id.clone(),
+                                remote_peer_id: Some(peer_str),
+                                connection_id: Some(conn_str),
+                                event_type: "ApprovalRejected".to_string(),
+                                connection_state: "Rejected".to_string(),
+                                request_id: Some(request_id),
+                                approval_deadline_ms: Some(pending.expires_at_ms),
+                                reason: Some("Approval response sent: Rejected".to_string()),
+                                initiator: Some("local".to_string()),
+                            });
                         }
 
                         pending_closes.push((pending.connection_id, Instant::now() + Duration::from_millis(60)));
                         let _ = reply.send(Ok(()));
                     }
                     SwarmCommand::DisconnectPeer { peer_id, reply } => {
+                        swarm.behaviour_mut().keepalive.set_approved(peer_id, false);
                         if !swarm.is_connected(&peer_id) {
                             let _ = reply.send(Err("Peer is not currently connected.".to_string()));
                             continue;
                         }
+                        locally_disconnected_peers.insert(peer_id);
                         match swarm.disconnect_peer_id(peer_id) {
                             Ok(()) => {
                                 let _ = reply.send(Ok(()));
                             }
                             Err(()) => {
+                                locally_disconnected_peers.remove(&peer_id);
                                 let _ = reply.send(Err("Failed to disconnect peer.".to_string()));
                             }
                         }
@@ -915,12 +1032,14 @@ async fn run_swarm_loop(
                         let remote_addr = endpoint.get_remote_address().to_string();
                         let peer_str = peer_id.to_string();
                         let conn_str = connection_id.to_string();
+                        let now_ms = current_epoch_ms();
 
                         match endpoint {
                             ConnectedPoint::Dialer { .. } => {
                                 if let Some(reply) = pending_dials.remove(&peer_id) {
                                     if let Err(err) = verify_expected_peer_id(&peer_id, &peer_id) {
                                         let _ = reply.send(Err(err));
+                                        locally_closed_connections.insert(connection_id);
                                         let _ = swarm.close_connection(connection_id);
                                         continue;
                                     }
@@ -932,12 +1051,24 @@ async fn run_swarm_loop(
 
                                     if let Ok(mut t) = telemetry.lock() {
                                         t.unapproved_connections
-                                            .insert(conn_str, (peer_str.clone(), remote_addr.clone()));
+                                            .insert(conn_str.clone(), (peer_str.clone(), remote_addr.clone()));
                                         t.mark_pending_approval(
                                             &peer_str,
                                             Some(remote_addr.clone()),
-                                            current_epoch_ms(),
+                                            now_ms,
                                         );
+                                        t.push_lifecycle_log(ConnectionLifecycleLog {
+                                            timestamp_ms: now_ms,
+                                            local_peer_id: local_peer_id.clone(),
+                                            remote_peer_id: Some(peer_str),
+                                            connection_id: Some(conn_str),
+                                            event_type: "NoiseAuthenticatedOutbound".to_string(),
+                                            connection_state: "PendingApproval".to_string(),
+                                            request_id: None,
+                                            approval_deadline_ms: None,
+                                            reason: Some("Noise completed; approval request sent".to_string()),
+                                            initiator: Some("local".to_string()),
+                                        });
                                     }
 
                                     pending_outbound_approvals.insert(
@@ -954,14 +1085,27 @@ async fn run_swarm_loop(
                             ConnectedPoint::Listener { .. } => {
                                 if let Ok(mut t) = telemetry.lock() {
                                     if t.active_connections.contains_key(&peer_str) {
+                                        swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
                                         t.record_approved_connection(
                                             &peer_str,
                                             &conn_str,
                                             remote_addr,
-                                            current_epoch_ms(),
+                                            now_ms,
                                         );
                                     } else {
-                                        t.unapproved_connections.insert(conn_str, (peer_str, remote_addr));
+                                        t.unapproved_connections.insert(conn_str.clone(), (peer_str.clone(), remote_addr));
+                                        t.push_lifecycle_log(ConnectionLifecycleLog {
+                                            timestamp_ms: now_ms,
+                                            local_peer_id: local_peer_id.clone(),
+                                            remote_peer_id: Some(peer_str),
+                                            connection_id: Some(conn_str),
+                                            event_type: "NoiseAuthenticatedInbound".to_string(),
+                                            connection_state: "Unapproved".to_string(),
+                                            request_id: None,
+                                            approval_deadline_ms: None,
+                                            reason: Some("Awaiting approval request".to_string()),
+                                            initiator: Some("remote".to_string()),
+                                        });
                                     }
                                 }
                             }
@@ -971,15 +1115,38 @@ async fn run_swarm_loop(
                         peer_id,
                         connection_id,
                         num_established,
+                        cause,
                         ..
                     } => {
                         let conn_str = connection_id.to_string();
                         let peer_str = peer_id.to_string();
+                        let now_ms = current_epoch_ms();
 
-                        // Clean up any inbound pending approval tied to this connection.
-                        pending_inbound_approvals.retain(|_, item| item.connection_id != connection_id);
+                        let was_local = locally_closed_connections.remove(&connection_id)
+                            || (num_established == 0 && locally_disconnected_peers.remove(&peer_id));
 
-                        // Fail any outbound approval waiting on this connection.
+                        if num_established == 0 {
+                            swarm.behaviour_mut().keepalive.set_approved(peer_id, false);
+                        }
+
+                        let initiator = if was_local { "local" } else { "remote" };
+                        let reason_str = if was_local {
+                            "Local connection closed.".to_string()
+                        } else if let Some(ref err) = cause {
+                            format!("Remote peer disconnected ({err}).")
+                        } else {
+                            "Remote peer disconnected.".to_string()
+                        };
+
+                        let removed_reqs: Vec<String> = pending_inbound_approvals
+                            .iter()
+                            .filter(|(_, item)| item.connection_id == connection_id)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for req_id in &removed_reqs {
+                            pending_inbound_approvals.remove(req_id);
+                        }
+
                         let failed_outbound: Vec<OutboundRequestId> = pending_outbound_approvals
                             .iter()
                             .filter(|(_, item)| item.connection_id == connection_id)
@@ -987,7 +1154,7 @@ async fn run_swarm_loop(
                             .collect();
                         for id in failed_outbound {
                             if let Some(pending) = pending_outbound_approvals.remove(&id) {
-                                let _ = pending.reply.send(Err("Remote peer closed the connection before approval.".to_string()));
+                                let _ = pending.reply.send(Err(reason_str.clone()));
                             }
                         }
 
@@ -996,15 +1163,45 @@ async fn run_swarm_loop(
                                 &peer_str,
                                 &conn_str,
                                 num_established as usize,
-                                current_epoch_ms(),
+                                Some(reason_str.clone()),
+                                now_ms,
                             );
+                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                timestamp_ms: now_ms,
+                                local_peer_id: local_peer_id.clone(),
+                                remote_peer_id: Some(peer_str),
+                                connection_id: Some(conn_str),
+                                event_type: "ConnectionClosed".to_string(),
+                                connection_state: if num_established > 0 {
+                                    "Connected".to_string()
+                                } else {
+                                    "Disconnected".to_string()
+                                },
+                                request_id: removed_reqs.into_iter().next(),
+                                approval_deadline_ms: None,
+                                reason: Some(reason_str),
+                                initiator: Some(initiator.to_string()),
+                            });
                         }
                     }
                     SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                         let msg = format_dial_error(&error, peer_id.as_ref());
+                        let now_ms = current_epoch_ms();
                         if let Some(pid) = peer_id {
                             if let Ok(mut t) = telemetry.lock() {
-                                t.record_connection_failed(&pid.to_string(), msg.clone(), current_epoch_ms());
+                                t.record_connection_failed(&pid.to_string(), msg.clone(), now_ms);
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(pid.to_string()),
+                                    connection_id: None,
+                                    event_type: "DialFailure".to_string(),
+                                    connection_state: "Failed".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(msg.clone()),
+                                    initiator: Some("local".to_string()),
+                                });
                             }
                             if let Some(tx) = pending_dials.remove(&pid) {
                                 let _ = tx.send(Err(msg));
@@ -1021,6 +1218,7 @@ async fn run_swarm_loop(
                         request_response::Message::Request { channel, .. } => {
                             let peer_str = peer.to_string();
                             let conn_str = connection_id.to_string();
+                            let now_ms = current_epoch_ms();
 
                             let already_approved = telemetry
                                 .lock()
@@ -1061,7 +1259,6 @@ async fn run_swarm_loop(
                             let req_id = format!("req-{next_request_seq}");
                             next_request_seq += 1;
 
-                            let now_ms = current_epoch_ms();
                             let expires_at = Instant::now() + approval_timeout;
                             let expires_at_ms = now_ms + approval_timeout.as_millis() as u64;
 
@@ -1071,7 +1268,7 @@ async fn run_swarm_loop(
                                     PendingInboundRecord {
                                         request_id: req_id.clone(),
                                         peer_id: peer_str.clone(),
-                                        connection_id: conn_str,
+                                        connection_id: conn_str.clone(),
                                         remote_address: remote_address.clone(),
                                         received_at_ms: now_ms,
                                         expires_at_ms,
@@ -1079,6 +1276,18 @@ async fn run_swarm_loop(
                                     },
                                 );
                                 t.mark_pending_approval(&peer_str, Some(remote_address.clone()), now_ms);
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str),
+                                    event_type: "ApprovalRequestReceived".to_string(),
+                                    connection_state: "PendingApproval".to_string(),
+                                    request_id: Some(req_id.clone()),
+                                    approval_deadline_ms: Some(expires_at_ms),
+                                    reason: None,
+                                    initiator: Some("remote".to_string()),
+                                });
                             }
 
                             pending_inbound_approvals.insert(
@@ -1089,6 +1298,7 @@ async fn run_swarm_loop(
                                     remote_address,
                                     channel,
                                     expires_at,
+                                    expires_at_ms,
                                 },
                             );
                         }
@@ -1098,15 +1308,30 @@ async fn run_swarm_loop(
                         } => {
                             if let Some(pending) = pending_outbound_approvals.remove(&request_id) {
                                 let peer_str = pending.peer_id.to_string();
+                                let conn_str = pending.connection_id.to_string();
+                                let now_ms = current_epoch_ms();
                                 match response {
                                     ApprovalResponse::Accepted => {
+                                        swarm.behaviour_mut().keepalive.set_approved(pending.peer_id, true);
                                         if let Ok(mut t) = telemetry.lock() {
                                             t.record_approved_connection(
                                                 &peer_str,
-                                                &pending.connection_id.to_string(),
+                                                &conn_str,
                                                 pending.remote_address,
-                                                current_epoch_ms(),
+                                                now_ms,
                                             );
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: Some(conn_str),
+                                                event_type: "ApprovalResponseReceived".to_string(),
+                                                connection_state: "Connected".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some("Accepted by remote peer".to_string()),
+                                                initiator: Some("remote".to_string()),
+                                            });
                                         }
                                         let _ = pending.reply.send(Ok(()));
                                     }
@@ -1115,21 +1340,43 @@ async fn run_swarm_loop(
                                             t.record_connection_rejected(
                                                 &peer_str,
                                                 reason.clone(),
-                                                current_epoch_ms(),
+                                                now_ms,
                                             );
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: Some(conn_str),
+                                                event_type: "ApprovalResponseReceived".to_string(),
+                                                connection_state: "Rejected".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some(reason.clone()),
+                                                initiator: Some("remote".to_string()),
+                                            });
                                         }
+                                        locally_closed_connections.insert(pending.connection_id);
                                         let _ = swarm.close_connection(pending.connection_id);
                                         let _ = pending.reply.send(Err(reason));
                                     }
                                     ApprovalResponse::TimedOut => {
-                                        let msg = "Connection approval timed out on remote peer.".to_string();
+                                        let msg = "Approval request expired on remote peer.".to_string();
                                         if let Ok(mut t) = telemetry.lock() {
-                                            t.record_connection_failed(
-                                                &peer_str,
-                                                msg.clone(),
-                                                current_epoch_ms(),
-                                            );
+                                            t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: Some(conn_str),
+                                                event_type: "ApprovalResponseReceived".to_string(),
+                                                connection_state: "Failed".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some(msg.clone()),
+                                                initiator: Some("remote".to_string()),
+                                            });
                                         }
+                                        locally_closed_connections.insert(pending.connection_id);
                                         let _ = swarm.close_connection(pending.connection_id);
                                         let _ = pending.reply.send(Err(msg));
                                     }
@@ -1143,14 +1390,28 @@ async fn run_swarm_loop(
                         },
                     )) => {
                         if let Some(pending) = pending_outbound_approvals.remove(&request_id) {
-                            let msg = format!("Connection approval failed: {error}");
+                            let msg = format!("Approval response timed out or failed: {error}");
+                            let now_ms = current_epoch_ms();
                             if let Ok(mut t) = telemetry.lock() {
                                 t.record_connection_failed(
                                     &pending.peer_id.to_string(),
                                     msg.clone(),
-                                    current_epoch_ms(),
+                                    now_ms,
                                 );
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(pending.peer_id.to_string()),
+                                    connection_id: Some(pending.connection_id.to_string()),
+                                    event_type: "ApprovalOutboundFailure".to_string(),
+                                    connection_state: "Failed".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(msg.clone()),
+                                    initiator: Some("system".to_string()),
+                                });
                             }
+                            locally_closed_connections.insert(pending.connection_id);
                             let _ = swarm.close_connection(pending.connection_id);
                             let _ = pending.reply.send(Err(msg));
                         }
@@ -1170,6 +1431,7 @@ async fn run_swarm_loop(
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::Identify(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Ping(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(_))
+                    | SwarmEvent::Behaviour(ShadowBehaviourEvent::Keepalive(_))
                     | _ => {}
                 }
             }
@@ -1224,6 +1486,10 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
         .as_ref()
         .map(|t| t.pending_request_snapshots())
         .unwrap_or_default();
+    let recent_lifecycle_events = telemetry
+        .as_ref()
+        .map(|t| t.recent_events.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
     let connected_peers = connected_peer_details.len();
     let telemetry_err = telemetry.as_ref().and_then(|t| t.last_error.clone());
     let telemetry_disc_err = telemetry.as_ref().and_then(|t| t.discovery_error.clone());
@@ -1249,6 +1515,7 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
         connected_peer_details,
         peer_connection_states,
         pending_connection_requests,
+        recent_lifecycle_events,
         transport: "TCP".to_string(),
         security: "Noise".to_string(),
         multiplexer: "Yamux".to_string(),
@@ -1320,7 +1587,6 @@ mod tests {
         let node_a = NetworkManager::new();
         let node_b = NetworkManager::new();
 
-        // Both nodes bind `/ip4/0.0.0.0/tcp/0` (the exact wildcard listener that triggered 10048).
         node_a
             .start_with_identity(&id_a, DEFAULT_LAN_LISTEN_ADDR)
             .await
@@ -1341,16 +1607,119 @@ mod tests {
         };
 
         let req_id = wait_for_pending_request(&node_b).await;
-        node_b
-            .accept_connection_request(&req_id)
-            .await
-            .expect("accept succeeds");
+        node_b.accept_connection_request(&req_id).await.unwrap();
 
         let res = connect_task.await.unwrap();
         assert!(
             res.is_ok(),
-            "dial on wildcard listener must not fail with 10048: {res:?}"
+            "dial on wildcard listener must succeed: {res:?}"
         );
+
+        node_a.stop().await;
+        node_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn approval_request_remains_pending_through_polling_and_full_lifetime() {
+        let (id_a, _) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        // Configure a 1.2s approval timeout and 1.5s idle timeout to test deterministically
+        let node_a =
+            NetworkManager::with_timeouts(Duration::from_millis(1200), Duration::from_millis(1500));
+        let node_b =
+            NetworkManager::with_timeouts(Duration::from_millis(1200), Duration::from_millis(1500));
+
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+
+        let peer_b = PeerId::from_str(&peer_b_str).unwrap();
+        let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
+        node_a.inject_discovered_peer_for_test(peer_b, addr_b).await;
+
+        let connect_task = {
+            let node_a = node_a.clone();
+            let peer_b_str = peer_b_str.clone();
+            tokio::spawn(async move { node_a.connect_to_peer(&peer_b_str).await })
+        };
+
+        let req_id = wait_for_pending_request(&node_b).await;
+
+        // Simulate 800ms of frequent frontend status/pending polling: request must NOT disappear!
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let snap = node_b.pending_requests_snapshot().await;
+            assert_eq!(snap.pending_requests.len(), 1);
+            assert_eq!(snap.pending_requests[0].request_id, req_id);
+        }
+
+        // Accepting at ~850ms (before 1200ms deadline) must still succeed!
+        node_b.accept_connection_request(&req_id).await.unwrap();
+        assert!(connect_task.await.unwrap().is_ok());
+
+        node_a.stop().await;
+        node_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn accepted_connection_remains_alive_past_idle_and_approval_timeouts() {
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        // Short 250ms idle timeout and 350ms approval timeout: without ApprovedKeepAliveBehaviour,
+        // Swarm would drop the accepted connection after 250ms!
+        let node_a =
+            NetworkManager::with_timeouts(Duration::from_millis(350), Duration::from_millis(250));
+        let node_b =
+            NetworkManager::with_timeouts(Duration::from_millis(350), Duration::from_millis(250));
+
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+
+        let peer_b = PeerId::from_str(&peer_b_str).unwrap();
+        let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
+        node_a.inject_discovered_peer_for_test(peer_b, addr_b).await;
+
+        let connect_task = {
+            let node_a = node_a.clone();
+            let peer_b_str = peer_b_str.clone();
+            tokio::spawn(async move { node_a.connect_to_peer(&peer_b_str).await })
+        };
+
+        let req_id = wait_for_pending_request(&node_b).await;
+        node_b.accept_connection_request(&req_id).await.unwrap();
+        connect_task.await.unwrap().unwrap();
+
+        // Sleep 1000ms (4x the 250ms idle timeout and ~3x the approval timeout!)
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        let status_a_later = node_a.status().await;
+        let status_b_later = node_b.status().await;
+        assert_eq!(status_a_later.connected_peers, 1);
+        assert_eq!(status_b_later.connected_peers, 1);
+        assert!(node_a.ensure_peer_approved(&peer_b_str).await.is_ok());
+        assert!(node_b.ensure_peer_approved(&peer_a_str).await.is_ok());
+
+        // Real disconnect must update BOTH peers and require fresh approval afterwards
+        node_a.disconnect_from_peer(&peer_b_str).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(node_a.status().await.connected_peers, 0);
+        assert_eq!(node_b.status().await.connected_peers, 0);
+        assert!(node_a.ensure_peer_approved(&peer_b_str).await.is_err());
+        assert!(node_b.ensure_peer_approved(&peer_a_str).await.is_err());
 
         node_a.stop().await;
         node_b.stop().await;
@@ -1377,7 +1746,6 @@ mod tests {
         let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
         node_a.inject_discovered_peer_for_test(peer_b, addr_b).await;
 
-        // Before approval, unauthorized app-level operations must be blocked.
         assert!(node_a.ensure_peer_approved(&peer_b_str).await.is_err());
 
         let connect_task = {
@@ -1388,11 +1756,9 @@ mod tests {
 
         let req_id = wait_for_pending_request(&node_b).await;
 
-        // While PendingApproval, neither side should report connected_peers > 0 or allow app ops.
         assert_eq!(node_b.status().await.connected_peers, 0);
         assert!(node_b.ensure_peer_approved(&peer_a_str).await.is_err());
 
-        // Accept on B -> both sides become Connected.
         let status_b_accepted = node_b.accept_connection_request(&req_id).await.unwrap();
         assert_eq!(status_b_accepted.connected_peers, 1);
         assert!(node_b.ensure_peer_approved(&peer_a_str).await.is_ok());
@@ -1401,11 +1767,9 @@ mod tests {
         assert_eq!(status_a_connected.connected_peers, 1);
         assert!(node_a.ensure_peer_approved(&peer_b_str).await.is_ok());
 
-        // Duplicate connect while already connected must be rejected.
         let dup_err = node_a.connect_to_peer(&peer_b_str).await.unwrap_err();
         assert!(dup_err.contains("already connected"));
 
-        // Disconnect cleanly.
         let disconnected = node_a.disconnect_from_peer(&peer_b_str).await.unwrap();
         assert_eq!(disconnected.connected_peers, 0);
 
@@ -1449,8 +1813,6 @@ mod tests {
 
         let err = connect_task.await.unwrap().unwrap_err();
         assert!(err.contains("rejected"));
-
-        // Verify neither side has an approved connection.
         assert_eq!(node_a.status().await.connected_peers, 0);
         assert!(node_b.ensure_peer_approved(&peer_a_str).await.is_err());
 
@@ -1463,8 +1825,10 @@ mod tests {
         let (id_a, _) = create_test_identity();
         let (id_b, peer_b_str) = create_test_identity();
 
-        let node_a = NetworkManager::with_approval_timeout(Duration::from_millis(250));
-        let node_b = NetworkManager::with_approval_timeout(Duration::from_millis(250));
+        let node_a =
+            NetworkManager::with_timeouts(Duration::from_millis(250), Duration::from_millis(1000));
+        let node_b =
+            NetworkManager::with_timeouts(Duration::from_millis(250), Duration::from_millis(1000));
 
         node_a
             .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
@@ -1480,9 +1844,9 @@ mod tests {
         node_a.inject_discovered_peer_for_test(peer_b, addr_b).await;
 
         let err = node_a.connect_to_peer(&peer_b_str).await.unwrap_err();
-        assert!(err.contains("timed out") || err.contains("closed"));
+        assert!(err.contains("expired") || err.contains("timed out") || err.contains("closed"));
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
             node_b
                 .pending_requests_snapshot()
@@ -1555,5 +1919,78 @@ mod tests {
         assert!(missing_err.contains("not found"));
 
         manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_approval_clears_pending_request_and_logs_reason() {
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+
+        let peer_b = PeerId::from_str(&peer_b_str).unwrap();
+        let addr_b: Multiaddr = status_b.listening_addresses[0].parse().unwrap();
+        node_a.inject_discovered_peer_for_test(peer_b, addr_b).await;
+
+        let connect_task = {
+            let node_a = node_a.clone();
+            let peer_b_str = peer_b_str.clone();
+            tokio::spawn(async move { node_a.connect_to_peer(&peer_b_str).await })
+        };
+
+        let _req_id = wait_for_pending_request(&node_b).await;
+
+        // Node A abruptly stops before Node B accepts or rejects.
+        node_a.stop().await;
+        let _ = connect_task.await;
+
+        // Node B must clear the pending request and record the closure reason.
+        for _ in 0..20 {
+            if node_b
+                .pending_requests_snapshot()
+                .await
+                .pending_requests
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            node_b
+                .pending_requests_snapshot()
+                .await
+                .pending_requests
+                .is_empty()
+        );
+        let status_b_after = node_b.status().await;
+        assert_eq!(status_b_after.connected_peers, 0);
+        assert!(
+            status_b_after
+                .recent_lifecycle_events
+                .iter()
+                .any(|ev| ev.event_type == "ConnectionClosed"
+                    && ev.remote_peer_id.as_deref() == Some(peer_a_str.as_str()))
+        );
+
+        node_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn default_timeouts_exceed_10s_request_and_idle_thresholds() {
+        let manager = NetworkManager::new();
+        let guard = manager.inner.lock().await;
+        assert_eq!(guard.approval_timeout, Duration::from_secs(30));
+        assert!(guard.idle_connection_timeout > guard.approval_timeout);
     }
 }

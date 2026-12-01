@@ -84,6 +84,7 @@ export function NetworkExplorerPage({
   const discoveredPeers = nodeStatus?.discoveredPeers ?? [];
   const connectedPeers = nodeStatus?.connectedPeerDetails ?? [];
   const connectionStates = nodeStatus?.peerConnectionStates ?? [];
+  const recentLifecycleEvents = nodeStatus?.recentLifecycleEvents ?? [];
   const connectedCount = nodeStatus?.connectedPeers ?? 0;
   const activeError =
     networkError ?? nodeStatus?.discoveryError ?? nodeStatus?.lastError ?? null;
@@ -476,7 +477,9 @@ export function NetworkExplorerPage({
                   ? "Connecting"
                   : attempt?.state ?? "Disconnected";
               const peerError =
-                effectiveState === "Failed" || effectiveState === "Rejected"
+                effectiveState === "Failed" ||
+                effectiveState === "Rejected" ||
+                effectiveState === "Disconnected"
                   ? attempt?.lastError
                   : null;
 
@@ -602,6 +605,54 @@ export function NetworkExplorerPage({
                 </div>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Recent Connection Events</h2>
+            <p className="card-description">
+              Structured lifecycle history from the Rust Swarm (timeouts,
+              rejections, and disconnect reasons remain visible here).
+            </p>
+          </div>
+          <StatusBadge
+            label={`${recentLifecycleEvents.length} Events`}
+            tone="neutral"
+          />
+        </div>
+
+        {recentLifecycleEvents.length === 0 ? (
+          <p className="card-description">
+            No connection lifecycle events recorded in this session yet.
+          </p>
+        ) : (
+          <div className="info-list">
+            {[...recentLifecycleEvents]
+              .reverse()
+              .slice(0, 10)
+              .map((ev, idx) => (
+                <div
+                  key={`${ev.timestampMs}-${ev.eventType}-${idx}`}
+                  className="info-row"
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span className="info-key" style={{ color: "var(--text-primary)" }}>
+                      {ev.eventType} • {ev.connectionState}
+                    </span>
+                    <span className="card-description" style={{ marginTop: 0 }}>
+                      {ev.reason ?? "No extra detail"}
+                      {ev.remotePeerId ? ` • Peer: ${ev.remotePeerId.slice(0, 14)}...` : ""}
+                      {ev.initiator ? ` (${ev.initiator})` : ""}
+                    </span>
+                  </div>
+                  <span className="info-value">
+                    {formatTimestamp(ev.timestampMs)}
+                  </span>
+                </div>
+              ))}
           </div>
         )}
       </section>

@@ -45,6 +45,19 @@ export interface PendingConnectionRequest {
   remainingSeconds: number;
 }
 
+export interface ConnectionLifecycleLog {
+  timestampMs: number;
+  localPeerId: string;
+  remotePeerId: string | null;
+  connectionId: string | null;
+  eventType: string;
+  connectionState: string;
+  requestId: string | null;
+  approvalDeadlineMs: number | null;
+  reason: string | null;
+  initiator: string | null;
+}
+
 export interface DiscoveredPeersSnapshot {
   localPeerId: string | null;
   discoveryState: DiscoveryState;
@@ -76,6 +89,7 @@ export interface NetworkNodeStatus {
   connectedPeerDetails: ConnectedPeerInfo[];
   peerConnectionStates: PeerConnectionAttemptInfo[];
   pendingConnectionRequests: PendingConnectionRequest[];
+  recentLifecycleEvents: ConnectionLifecycleLog[];
   transport: string;
   security: string;
   multiplexer: string;

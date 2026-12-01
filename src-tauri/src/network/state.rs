@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use super::logging::ConnectionLifecycleLog;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum NodeLifecycleState {
     Stopped,
@@ -31,7 +33,6 @@ pub enum PeerConnectionState {
 }
 
 /// Real peer record discovered via mDNS on the local network.
-/// A discovered peer is NOT automatically a connected peer.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredPeerInfo {
@@ -54,7 +55,7 @@ pub struct ConnectedPeerInfo {
     pub state: PeerConnectionState,
 }
 
-/// Tracks the lifecycle state of a peer connection attempt.
+/// Tracks the lifecycle state of a peer connection attempt or closure.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerConnectionAttemptInfo {
@@ -79,7 +80,6 @@ pub struct PendingConnectionRequest {
     pub remaining_seconds: u64,
 }
 
-/// Snapshot returned by `get_discovered_peers`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredPeersSnapshot {
@@ -89,7 +89,6 @@ pub struct DiscoveredPeersSnapshot {
     pub discovery_error: Option<String>,
 }
 
-/// Snapshot returned by `get_connected_peers`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedPeersSnapshot {
@@ -98,7 +97,6 @@ pub struct ConnectedPeersSnapshot {
     pub connection_states: Vec<PeerConnectionAttemptInfo>,
 }
 
-/// Snapshot returned by `get_pending_connection_requests`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingRequestsSnapshot {
@@ -122,6 +120,7 @@ pub struct NetworkNodeStatus {
     pub connected_peer_details: Vec<ConnectedPeerInfo>,
     pub peer_connection_states: Vec<PeerConnectionAttemptInfo>,
     pub pending_connection_requests: Vec<PendingConnectionRequest>,
+    pub recent_lifecycle_events: Vec<ConnectionLifecycleLog>,
     pub transport: String,
     pub security: String,
     pub multiplexer: String,

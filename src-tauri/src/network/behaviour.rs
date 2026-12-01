@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use libp2p::{
     StreamProtocol, identify, mdns, ping,
     request_response::{self, ProtocolSupport},
@@ -6,6 +8,8 @@ use libp2p::{
 };
 use libp2p_identity::PublicKey;
 use serde::{Deserialize, Serialize};
+
+use super::keepalive::ApprovedKeepAliveBehaviour;
 
 pub const APPROVAL_PROTOCOL: &str = "/shadowshare/connection-approval/1.0.0";
 
@@ -23,9 +27,9 @@ pub enum ApprovalResponse {
     TimedOut,
 }
 
-/// Core libp2p network behaviour for SHADOWSHARE Stage 2.4.1.
-/// Includes Identify, Ping, toggleable mDNS, and authenticated connection approval
-/// over Noise + Yamux.
+/// Core libp2p network behaviour for SHADOWSHARE Stage 2.4.2.
+/// Preserves Identify, Ping, toggleable mDNS, authenticated Connection Approval,
+/// and ApprovedKeepAliveBehaviour so approved peer links stay connected.
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 pub struct ShadowBehaviour {
@@ -33,10 +37,15 @@ pub struct ShadowBehaviour {
     pub ping: ping::Behaviour,
     pub mdns: Toggle<mdns::tokio::Behaviour>,
     pub approval: request_response::json::Behaviour<ApprovalRequest, ApprovalResponse>,
+    pub keepalive: ApprovedKeepAliveBehaviour,
 }
 
 impl ShadowBehaviour {
-    pub fn new(local_public_key: PublicKey, enable_mdns: bool) -> Result<Self, String> {
+    pub fn new(
+        local_public_key: PublicKey,
+        enable_mdns: bool,
+        approval_timeout: Duration,
+    ) -> Result<Self, String> {
         let local_peer_id = local_public_key.to_peer_id();
         let identify_config =
             identify::Config::new("/shadowshare/0.1.0".to_string(), local_public_key);
@@ -49,19 +58,27 @@ impl ShadowBehaviour {
             Toggle::from(None)
         };
 
+        // Ensure request_response timeout strictly exceeds the user approval deadline
+        // so outbound approval requests never time out early at 10 seconds.
+        let request_timeout = approval_timeout + Duration::from_secs(15);
         let approval = request_response::json::Behaviour::new(
             [(
                 StreamProtocol::new(APPROVAL_PROTOCOL),
                 ProtocolSupport::Full,
             )],
-            request_response::Config::default(),
+            request_response::Config::default().with_request_timeout(request_timeout),
         );
+
+        let ping_config = ping::Config::default()
+            .with_interval(Duration::from_secs(15))
+            .with_timeout(Duration::from_secs(20));
 
         Ok(Self {
             identify: identify::Behaviour::new(identify_config),
-            ping: ping::Behaviour::new(ping::Config::default()),
+            ping: ping::Behaviour::new(ping_config),
             mdns: mdns_behaviour,
             approval,
+            keepalive: ApprovedKeepAliveBehaviour::new(),
         })
     }
 }
