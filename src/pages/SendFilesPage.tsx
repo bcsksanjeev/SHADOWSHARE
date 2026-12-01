@@ -16,6 +16,11 @@ import {
   formatTransferSpeed,
   shortPeerId,
 } from "../utils/format";
+import {
+  formatRejectionSummary,
+  formatTransferStatusLabel,
+  isTransferVisiblyCompleted,
+} from "../utils/transferUi";
 
 interface SendFilesPageProps {
   nodeStatus: NetworkNodeStatus | null;
@@ -471,11 +476,7 @@ export function SendFilesPage({
 
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <StatusBadge
-                        label={
-                          tx.status === "PendingApproval"
-                            ? "Awaiting Receiver Consent"
-                            : tx.status
-                        }
+                        label={formatTransferStatusLabel(tx)}
                         tone={outboundStatusTone(tx.status)}
                       />
                       <button
@@ -550,39 +551,48 @@ export function SendFilesPage({
           </div>
 
           <div className="info-list">
-            {recentOutbound.map((tx) => (
-              <div key={tx.transferId} className="info-row">
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 500, wordBreak: "break-all" }}>
-                    {tx.fileName}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: "var(--text-muted)",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  >
-                    To {shortPeerId(tx.peerId)} • {formatBytes(tx.fileSize)} •{" "}
-                    {formatEpochTime(tx.completedAtMs ?? tx.createdAtMs)}
-                  </div>
-                  {tx.errorReason ? (
-                    <div style={{ fontSize: 11.5, color: "var(--gold-main)", marginTop: 2 }}>
-                      {tx.errorReason}
+            {recentOutbound.map((tx) => {
+              const rejectionSummary = formatRejectionSummary(tx);
+              const badgeTone =
+                tx.status === "Completed" && !isTransferVisiblyCompleted(tx)
+                  ? "gold"
+                  : outboundStatusTone(tx.status);
+              return (
+                <div key={tx.transferId} className="info-row">
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13, fontWeight: 500, wordBreak: "break-all" }}>
+                      {tx.fileName}
                     </div>
-                  ) : null}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {tx.sha256 ? (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        fontFamily: "var(--font-mono)",
+                      }}
+                    >
+                      To {shortPeerId(tx.peerId)} • {formatBytes(tx.fileSize)} •{" "}
+                      {formatEpochTime(tx.completedAtMs ?? tx.createdAtMs)}
+                    </div>
+                    {rejectionSummary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--gold-main)", marginTop: 2 }}>
+                        {rejectionSummary}
+                      </div>
+                    ) : tx.errorReason ? (
+                      <div style={{ fontSize: 11.5, color: "var(--gold-main)", marginTop: 2 }}>
+                        {tx.errorReason}
+                      </div>
+                    ) : null}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <StatusBadge
-                      label={`SHA-256 ${tx.sha256.slice(0, 10)}...`}
-                      tone="neutral"
+                      label={`SHA-256: ${tx.verificationStatus}`}
+                      tone={tx.verificationStatus === "Verified" ? "purple" : "neutral"}
                     />
-                  ) : null}
-                  <StatusBadge label={tx.status} tone={outboundStatusTone(tx.status)} />
+                    <StatusBadge label={formatTransferStatusLabel(tx)} tone={badgeTone} />
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       ) : null}

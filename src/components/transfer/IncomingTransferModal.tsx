@@ -5,6 +5,8 @@ import { formatBytes } from "../../utils/format";
 
 interface IncomingTransferModalProps {
   request: PendingIncomingTransfer;
+  queueCount?: number;
+  error?: string | null;
   busy: boolean;
   onAccept: (transferId: string) => void;
   onReject: (transferId: string) => void;
@@ -12,6 +14,8 @@ interface IncomingTransferModalProps {
 
 export function IncomingTransferModal({
   request,
+  queueCount = 1,
+  error = null,
   busy,
   onAccept,
   onReject,
@@ -71,11 +75,32 @@ export function IncomingTransferModal({
             </div>
           </div>
 
-          <StatusBadge
-            label={`Expires in ${request.remainingSeconds}s`}
-            tone="gold"
-          />
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {queueCount > 1 ? (
+              <StatusBadge label={`1 of ${queueCount}`} tone="purple" />
+            ) : null}
+            <StatusBadge
+              label={`Expires in ${request.remainingSeconds}s`}
+              tone="gold"
+            />
+          </div>
         </div>
+
+        {error ? (
+          <div
+            style={{
+              marginBottom: 14,
+              padding: "10px 12px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--gold-border)",
+              backgroundColor: "var(--gold-wash)",
+              color: "var(--gold-main)",
+              fontSize: 12.5,
+            }}
+          >
+            {error}
+          </div>
+        ) : null}
 
         <div className="info-list" style={{ marginBottom: 16 }}>
           <div className="info-row">

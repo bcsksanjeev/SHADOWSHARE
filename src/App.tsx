@@ -60,9 +60,17 @@ export function App() {
   >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [highlightedTransferId, setHighlightedTransferId] = useState<string | null>(null);
   const notifiedRequestIds = useRef<Set<string>>(new Set());
   const notifiedTransferIds = useRef<Set<string>>(new Set());
   const syncTrackerRef = useRef<SyncTrackerState>(createSyncTracker());
+
+  const handleSelectSection = useCallback((section: NavSectionId) => {
+    setActiveSection(section);
+    if (section !== "downloads") {
+      setHighlightedTransferId(null);
+    }
+  }, []);
 
   const commitNodeStatus = useCallback(
     (
@@ -396,11 +404,19 @@ export function App() {
     setTransferActionBusy(true);
     setTransferError(null);
     try {
-      await acceptFileTransfer(transferId);
+      const updated = await acceptFileTransfer(transferId);
       const snapshot = await getTransfersState();
       setTransfersState(snapshot);
+      setHighlightedTransferId(updated.transferId);
+      setActiveSection("downloads");
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : String(err));
+      try {
+        const latest = await getTransfersState();
+        setTransfersState(latest);
+      } catch {
+        // Ignore secondary refresh error
+      }
     } finally {
       setTransferActionBusy(false);
     }
@@ -410,11 +426,19 @@ export function App() {
     setTransferActionBusy(true);
     setTransferError(null);
     try {
-      await rejectFileTransfer(transferId);
+      const updated = await rejectFileTransfer(transferId);
       const snapshot = await getTransfersState();
       setTransfersState(snapshot);
+      setHighlightedTransferId(updated.transferId);
+      setActiveSection("downloads");
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : String(err));
+      try {
+        const latest = await getTransfersState();
+        setTransfersState(latest);
+      } catch {
+        // Ignore secondary refresh error
+      }
     } finally {
       setTransferActionBusy(false);
     }
@@ -424,9 +448,10 @@ export function App() {
     setTransferActionBusy(true);
     setTransferError(null);
     try {
-      await cancelFileTransfer(transferId);
+      const updated = await cancelFileTransfer(transferId);
       const snapshot = await getTransfersState();
       setTransfersState(snapshot);
+      setHighlightedTransferId(updated.transferId);
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -436,6 +461,7 @@ export function App() {
 
   const activePendingRequest = nodeStatus?.pendingConnectionRequests[0] ?? null;
   const activePendingTransfer = transfersState?.pendingIncoming[0] ?? null;
+  const incomingQueueCount = transfersState?.pendingIncoming.length ?? 0;
 
   const renderSection = () => {
     switch (activeSection) {
@@ -452,7 +478,7 @@ export function App() {
             onStopNode={handleStopNode}
             onStartDiscovery={handleStartDiscovery}
             onStopDiscovery={handleStopDiscovery}
-            onNavigate={setActiveSection}
+            onNavigate={handleSelectSection}
           />
         );
       case "send":
@@ -464,19 +490,20 @@ export function App() {
             onPickFiles={handlePickFiles}
             onSendFile={handleSendFile}
             onCancelTransfer={handleCancelTransfer}
-            onNavigate={setActiveSection}
+            onNavigate={handleSelectSection}
           />
         );
       case "downloads":
         return (
           <DownloadsPage
             transfersState={transfersState}
+            highlightedTransferId={highlightedTransferId}
             transferActionBusy={transferActionBusy}
             transferError={transferError}
             onAcceptIncoming={handleAcceptIncomingTransfer}
             onRejectIncoming={handleRejectIncomingTransfer}
             onCancelTransfer={handleCancelTransfer}
-            onNavigate={setActiveSection}
+            onNavigate={handleSelectSection}
           />
         );
       case "network":
@@ -493,11 +520,11 @@ export function App() {
             onStopDiscovery={handleStopDiscovery}
             onConnectPeer={handleConnectPeer}
             onDisconnectPeer={handleDisconnectPeer}
-            onNavigate={setActiveSection}
+            onNavigate={handleSelectSection}
           />
         );
       case "rooms":
-        return <PrivateRoomsPage onNavigate={setActiveSection} />;
+        return <PrivateRoomsPage onNavigate={handleSelectSection} />;
       case "settings":
         return (
           <SettingsPage
@@ -511,7 +538,7 @@ export function App() {
   return (
     <AppShell
       activeSection={activeSection}
-      onSelectSection={setActiveSection}
+      onSelectSection={handleSelectSection}
       appVersion={runtimeInfo?.version ?? "0.1.0"}
       nodeStatus={nodeStatus}
     >
@@ -526,6 +553,8 @@ export function App() {
       ) : activePendingTransfer ? (
         <IncomingTransferModal
           request={activePendingTransfer}
+          queueCount={incomingQueueCount}
+          error={transferError}
           busy={transferActionBusy}
           onAccept={handleAcceptIncomingTransfer}
           onReject={handleRejectIncomingTransfer}
