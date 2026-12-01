@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "SHADOWSHARE — Hybrid Peer-to-Peer Desktop File Sharing"
 authors = ["SHADOWSHARE"]
 edition = "2024"
+default-run = "shadowshare"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
