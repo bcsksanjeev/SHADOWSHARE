@@ -22,7 +22,7 @@ export function TopBar({ currentItem, appVersion, nodeStatus }: TopBarProps) {
       </div>
 
       <div className="topbar-meta">
-        <StatusBadge label={`v${appVersion} • Stage 2.4.2`} tone="gold" />
+        <StatusBadge label={`v${appVersion} • Stage 2.5`} tone="gold" />
         <StatusBadge
           label={
             isRunning

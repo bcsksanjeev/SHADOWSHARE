@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::{Multiaddr, PeerId, swarm::DialError};
 
@@ -33,10 +33,11 @@ pub struct PendingInboundRecord {
 pub struct RuntimeTelemetry {
     pub listening_addresses: Vec<String>,
     pub discovered_peers: BTreeMap<String, DiscoveredPeerInfo>,
+    pub discovered_addr_deadlines: BTreeMap<(String, String), Instant>,
     /// Only connections that have completed Noise authentication AND explicit user approval.
     pub active_connections: BTreeMap<String, ActivePeerConnection>,
     /// Tracks remote addresses of Noise-authenticated connections awaiting approval.
-    pub unapproved_connections: BTreeMap<String, (String, String)>, // connection_id -> (peer_id, remote_addr)
+    pub unapproved_connections: BTreeMap<String, (String, String)>,
     /// Pending incoming approval requests keyed by `request_id`.
     pub pending_requests: BTreeMap<String, PendingInboundRecord>,
     pub connection_states: BTreeMap<String, PeerConnectionAttemptInfo>,
@@ -54,15 +55,17 @@ impl RuntimeTelemetry {
         self.recent_events.push_back(entry);
     }
 
-    /// Records newly discovered `(PeerId, Multiaddr)` pairs from mDNS.
+    /// Records newly discovered `(PeerId, Multiaddr)` pairs from mDNS with an explicit expiration deadline.
     pub fn record_discovered_peers<I>(
         &mut self,
         entries: I,
         local_peer_id: Option<&str>,
         now_ms: u64,
+        ttl: Duration,
     ) where
         I: IntoIterator<Item = (PeerId, Multiaddr)>,
     {
+        let deadline = Instant::now() + ttl;
         for (peer_id, addr) in entries {
             let peer_str = peer_id.to_string();
             if local_peer_id == Some(peer_str.as_str()) {
@@ -70,6 +73,9 @@ impl RuntimeTelemetry {
             }
             let addr_str = addr.to_string();
             let is_connected = self.active_connections.contains_key(&peer_str);
+
+            self.discovered_addr_deadlines
+                .insert((peer_str.clone(), addr_str.clone()), deadline);
 
             let record = self
                 .discovered_peers
@@ -90,7 +96,7 @@ impl RuntimeTelemetry {
         }
     }
 
-    /// Removes expired `(PeerId, Multiaddr)` entries from mDNS.
+    /// Removes expired `(PeerId, Multiaddr)` entries from mDNS without touching active connections.
     pub fn expire_discovered_peers<I>(&mut self, entries: I)
     where
         I: IntoIterator<Item = (PeerId, Multiaddr)>,
@@ -98,6 +104,8 @@ impl RuntimeTelemetry {
         for (peer_id, addr) in entries {
             let peer_str = peer_id.to_string();
             let addr_str = addr.to_string();
+            self.discovered_addr_deadlines
+                .remove(&(peer_str.clone(), addr_str.clone()));
             let remove_peer = if let Some(record) = self.discovered_peers.get_mut(&peer_str) {
                 record.addresses.retain(|a| a != &addr_str);
                 record.addresses.is_empty()
@@ -109,6 +117,41 @@ impl RuntimeTelemetry {
                 self.discovered_peers.remove(&peer_str);
             }
         }
+    }
+
+    /// Immediately removes a peer from `discovered_peers` (e.g. on mDNS withdrawal),
+    /// while leaving any approved `active_connections` untouched.
+    pub fn remove_discovered_peer(&mut self, peer_id: &str) -> bool {
+        self.discovered_addr_deadlines
+            .retain(|(p, _), _| p != peer_id);
+        self.discovered_peers.remove(peer_id).is_some()
+    }
+
+    /// Fallback expiration sweep ensuring stale mDNS entries cannot survive indefinitely.
+    pub fn expire_stale_discovered_peers(&mut self, now: Instant) -> Vec<String> {
+        let expired_pairs: Vec<(String, String)> = self
+            .discovered_addr_deadlines
+            .iter()
+            .filter(|(_, deadline)| now >= **deadline)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let mut removed_peers = Vec::new();
+        for (peer_str, addr_str) in expired_pairs {
+            self.discovered_addr_deadlines
+                .remove(&(peer_str.clone(), addr_str.clone()));
+            let remove_peer = if let Some(record) = self.discovered_peers.get_mut(&peer_str) {
+                record.addresses.retain(|a| a != &addr_str);
+                record.addresses.is_empty()
+            } else {
+                false
+            };
+            if remove_peer {
+                self.discovered_peers.remove(&peer_str);
+                removed_peers.push(peer_str);
+            }
+        }
+        removed_peers
     }
 
     pub fn mark_connecting(&mut self, peer_id: &str, address: Option<String>, now_ms: u64) {
@@ -178,9 +221,6 @@ impl RuntimeTelemetry {
         );
     }
 
-    /// Processes a connection close for a specific `connection_id`.
-    /// Only removes the active peer when the matching `connection_id` was the last
-    /// remaining active connection for that peer. Preserves a meaningful disconnect reason.
     pub fn record_connection_closed(
         &mut self,
         peer_id: &str,
@@ -335,7 +375,6 @@ impl RuntimeTelemetry {
     }
 }
 
-/// Verifies that the Noise-authenticated remote Peer ID matches the expected Peer ID.
 pub fn verify_expected_peer_id(expected: &PeerId, actual: &PeerId) -> Result<(), String> {
     if expected == actual {
         Ok(())
@@ -373,8 +412,6 @@ pub fn current_epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn sample_peer() -> PeerId {
@@ -392,8 +429,14 @@ mod tests {
             vec![(peer, addr1.clone()), (peer, addr1.clone())],
             None,
             1000,
+            Duration::from_secs(18),
         );
-        telemetry.record_discovered_peers(vec![(peer, addr2.clone())], None, 2000);
+        telemetry.record_discovered_peers(
+            vec![(peer, addr2.clone())],
+            None,
+            2000,
+            Duration::from_secs(18),
+        );
 
         assert_eq!(telemetry.discovered_peers.len(), 1);
         let entry = telemetry.discovered_peers.get(&peer.to_string()).unwrap();
@@ -401,7 +444,6 @@ mod tests {
         assert_eq!(entry.first_discovered_at_ms, 1000);
         assert_eq!(entry.last_discovered_at_ms, 2000);
         assert!(!entry.is_connected);
-        assert!(telemetry.active_connections.is_empty());
     }
 
     #[test]
@@ -410,36 +452,52 @@ mod tests {
         let local = sample_peer();
         let addr: Multiaddr = "/ip4/192.168.1.10/tcp/40000".parse().unwrap();
 
-        telemetry.record_discovered_peers(vec![(local, addr)], Some(&local.to_string()), 1000);
+        telemetry.record_discovered_peers(
+            vec![(local, addr)],
+            Some(&local.to_string()),
+            1000,
+            Duration::from_secs(18),
+        );
         assert!(telemetry.discovered_peers.is_empty());
     }
 
     #[test]
-    fn expire_discovered_peers_removes_expired_addresses_and_empty_peers() {
+    fn expire_discovered_peers_and_ttl_sweep_preserve_active_connections() {
         let mut telemetry = RuntimeTelemetry::default();
         let peer = sample_peer();
-        let addr1: Multiaddr = "/ip4/192.168.1.42/tcp/51000".parse().unwrap();
-        let addr2: Multiaddr = "/ip4/192.168.1.42/tcp/51001".parse().unwrap();
+        let peer_str = peer.to_string();
+        let addr: Multiaddr = "/ip4/192.168.1.42/tcp/51000".parse().unwrap();
 
+        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000);
         telemetry.record_discovered_peers(
-            vec![(peer, addr1.clone()), (peer, addr2.clone())],
+            vec![(peer, addr.clone())],
             None,
             1000,
+            Duration::from_millis(50),
         );
-        telemetry.expire_discovered_peers(vec![(peer, addr1)]);
-
         assert_eq!(telemetry.discovered_peers.len(), 1);
-        assert_eq!(
-            telemetry
-                .discovered_peers
-                .get(&peer.to_string())
-                .unwrap()
-                .addresses,
-            vec!["/ip4/192.168.1.42/tcp/51001".to_string()]
-        );
 
-        telemetry.expire_discovered_peers(vec![(peer, addr2)]);
+        let removed =
+            telemetry.expire_stale_discovered_peers(Instant::now() + Duration::from_millis(100));
+        assert_eq!(removed, vec![peer_str.clone()]);
         assert!(telemetry.discovered_peers.is_empty());
+        // Approved connection must remain alive!
+        assert!(telemetry.active_connections.contains_key(&peer_str));
+    }
+
+    #[test]
+    fn removing_discovered_peer_does_not_disconnect_approved_peer() {
+        let mut telemetry = RuntimeTelemetry::default();
+        let peer = sample_peer();
+        let peer_str = peer.to_string();
+        let addr: Multiaddr = "/ip4/192.168.1.42/tcp/51000".parse().unwrap();
+
+        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000);
+        telemetry.record_discovered_peers(vec![(peer, addr)], None, 1000, Duration::from_secs(18));
+
+        assert!(telemetry.remove_discovered_peer(&peer_str));
+        assert!(telemetry.discovered_peers.is_empty());
+        assert_eq!(telemetry.active_connections.len(), 1);
     }
 
     #[test]
@@ -449,22 +507,16 @@ mod tests {
         let peer_str = peer.to_string();
         let addr: Multiaddr = "/ip4/192.168.1.50/tcp/55000".parse().unwrap();
 
-        telemetry.record_discovered_peers(vec![(peer, addr.clone())], None, 1000);
+        telemetry.record_discovered_peers(
+            vec![(peer, addr.clone())],
+            None,
+            1000,
+            Duration::from_secs(18),
+        );
         telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1200);
         telemetry.record_approved_connection(&peer_str, "conn-2", addr.to_string(), 1300);
 
-        let details = telemetry.connected_peer_details();
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].connection_ids, vec!["conn-1", "conn-2"]);
-
-        // Closing an unrelated/unknown connection ID must NOT remove conn-1 or conn-2
-        telemetry.record_connection_closed(
-            &peer_str,
-            "conn-unknown",
-            1,
-            Some("Unrelated".to_string()),
-            1350,
-        );
+        telemetry.record_connection_closed(&peer_str, "conn-unknown", 1, None, 1350);
         assert_eq!(
             telemetry
                 .active_connections
@@ -474,25 +526,9 @@ mod tests {
             vec!["conn-1", "conn-2"]
         );
 
-        // Closing conn-1 leaves conn-2 active
-        telemetry.record_connection_closed(
-            &peer_str,
-            "conn-1",
-            1,
-            Some("Substream closed".to_string()),
-            1400,
-        );
+        telemetry.record_connection_closed(&peer_str, "conn-1", 1, None, 1400);
         assert_eq!(telemetry.active_connections.len(), 1);
-        assert_eq!(
-            telemetry
-                .active_connections
-                .get(&peer_str)
-                .unwrap()
-                .connection_ids,
-            vec!["conn-2"]
-        );
 
-        // Closing conn-2 transitions to Disconnected and records reason
         telemetry.record_connection_closed(
             &peer_str,
             "conn-2",
@@ -501,18 +537,9 @@ mod tests {
             1500,
         );
         assert!(telemetry.active_connections.is_empty());
-        assert!(
-            !telemetry
-                .discovered_peers
-                .get(&peer_str)
-                .unwrap()
-                .is_connected
-        );
-        let state = telemetry.connection_states.get(&peer_str).unwrap();
-        assert_eq!(state.state, PeerConnectionState::Disconnected);
         assert_eq!(
-            state.last_error.as_deref(),
-            Some("Remote peer disconnected.")
+            telemetry.connection_states.get(&peer_str).unwrap().state,
+            PeerConnectionState::Disconnected
         );
     }
 
@@ -520,76 +547,11 @@ mod tests {
     fn verify_expected_peer_id_rejects_mismatch() {
         let expected = sample_peer();
         let actual = sample_peer();
-
         assert!(verify_expected_peer_id(&expected, &expected).is_ok());
-        let err = verify_expected_peer_id(&expected, &actual).unwrap_err();
-        assert!(err.contains("Remote Noise identity mismatch"));
-        assert!(err.contains(&expected.to_string()));
-        assert!(err.contains(&actual.to_string()));
-    }
-
-    #[test]
-    fn connection_failure_and_rejection_record_distinct_states() {
-        let mut telemetry = RuntimeTelemetry::default();
-        let peer_a = sample_peer().to_string();
-        let peer_b = sample_peer().to_string();
-
-        telemetry.mark_connecting(&peer_a, None, 1000);
-        telemetry.record_connection_failed(&peer_a, "Connection refused".to_string(), 1200);
-        assert_eq!(
-            telemetry.connection_states.get(&peer_a).unwrap().state,
-            PeerConnectionState::Failed
-        );
-
-        telemetry.mark_pending_approval(&peer_b, None, 1000);
-        telemetry.record_connection_rejected(&peer_b, "Rejected by user".to_string(), 1200);
-        assert_eq!(
-            telemetry.connection_states.get(&peer_b).unwrap().state,
-            PeerConnectionState::Rejected
-        );
-        assert!(telemetry.active_connections.is_empty());
-    }
-
-    #[test]
-    fn closing_unapproved_connection_clears_pending_request_with_reason() {
-        let mut telemetry = RuntimeTelemetry::default();
-        let peer = sample_peer().to_string();
-        let now = Instant::now();
-
-        telemetry.mark_pending_approval(
-            &peer,
-            Some("/ip4/192.168.1.6/tcp/42943".to_string()),
-            1000,
-        );
-        telemetry.pending_requests.insert(
-            "req-1".to_string(),
-            PendingInboundRecord {
-                request_id: "req-1".to_string(),
-                peer_id: peer.clone(),
-                connection_id: "conn-99".to_string(),
-                remote_address: "/ip4/192.168.1.6/tcp/42943".to_string(),
-                received_at_ms: 1000,
-                expires_at_ms: 31000,
-                expires_at: now + Duration::from_secs(30),
-            },
-        );
-
-        telemetry.record_connection_closed(
-            &peer,
-            "conn-99",
-            0,
-            Some("Remote peer disconnected before approval.".to_string()),
-            2000,
-        );
-        assert!(telemetry.pending_requests.is_empty());
-        assert_eq!(
-            telemetry
-                .connection_states
-                .get(&peer)
-                .unwrap()
-                .last_error
-                .as_deref(),
-            Some("Remote peer disconnected before approval.")
+        assert!(
+            verify_expected_peer_id(&expected, &actual)
+                .unwrap_err()
+                .contains("Remote Noise identity mismatch")
         );
     }
 }

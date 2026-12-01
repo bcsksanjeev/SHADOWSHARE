@@ -47,12 +47,12 @@ pub async fn start_local_network_discovery(
         .await
 }
 
-/// Stops Local Network mDNS discovery and cleans up the Swarm task and discovered peer list.
+/// Stops Local Network mDNS discovery while preserving active approved peer connections.
 #[tauri::command]
 pub async fn stop_local_network_discovery(
     network: State<'_, NetworkManager>,
 ) -> Result<NetworkNodeStatus, String> {
-    Ok(network.stop().await)
+    network.stop_local_network_discovery().await
 }
 
 /// Returns currently discovered mDNS peers and discovery state.

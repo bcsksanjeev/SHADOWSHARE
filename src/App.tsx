@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "./components/layout/AppShell";
 import { ConnectionApprovalModal } from "./components/network/ConnectionApprovalModal";
+import { IncomingTransferModal } from "./components/transfer/IncomingTransferModal";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DownloadsPage } from "./pages/DownloadsPage";
 import { NetworkExplorerPage } from "./pages/NetworkExplorerPage";
@@ -20,10 +21,20 @@ import {
   stopNetworkNode,
 } from "./services/networkService";
 import { fetchAppRuntimeInfo } from "./services/systemService";
+import {
+  acceptFileTransfer,
+  cancelFileTransfer,
+  getTransfersState,
+  inspectLocalFiles,
+  pickFilesNative,
+  rejectFileTransfer,
+  sendFileToPeer,
+} from "./services/transferService";
 import type { PublicIdentityInfo } from "./types/identity";
 import type { NavSectionId } from "./types/navigation";
 import type { NetworkNodeStatus } from "./types/network";
 import type { AppRuntimeInfo } from "./types/system";
+import type { LocalFileInfo, TransfersSnapshot } from "./types/transfer";
 
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSectionId>("dashboard");
@@ -33,13 +44,18 @@ export function App() {
     null,
   );
   const [nodeStatus, setNodeStatus] = useState<NetworkNodeStatus | null>(null);
+  const [transfersState, setTransfersState] =
+    useState<TransfersSnapshot | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [transferActionBusy, setTransferActionBusy] = useState(false);
   const [connectingPeerIds, setConnectingPeerIds] = useState<
     Record<string, boolean>
   >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const [transferError, setTransferError] = useState<string | null>(null);
   const notifiedRequestIds = useRef<Set<string>>(new Set());
+  const notifiedTransferIds = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let mounted = true;
@@ -76,10 +92,25 @@ export function App() {
         // Browser preview fallback handled by runtimeError
       });
 
+    getTransfersState()
+      .then((snapshot) => {
+        if (mounted) {
+          setTransfersState(snapshot);
+          setTransferError(null);
+        }
+      })
+      .catch(() => {
+        // Handled when running in Tauri WebView runtime
+      });
+
     return () => {
       mounted = false;
     };
   }, []);
+
+  const hasActiveTransfers =
+    (transfersState?.pendingIncoming.length ?? 0) > 0 ||
+    (transfersState?.activeTransfers.length ?? 0) > 0;
 
   // Poll uptime, listening addresses, discovered peers, pending approvals, and durations while running.
   useEffect(() => {
@@ -93,6 +124,19 @@ export function App() {
 
     return () => window.clearInterval(timer);
   }, [nodeStatus?.state]);
+
+  // Poll transfer requests, live chunk progress, speed, ETA, and history updates.
+  useEffect(() => {
+    if (nodeStatus?.state !== "Running" && !hasActiveTransfers) return;
+
+    const timer = window.setInterval(() => {
+      getTransfersState()
+        .then((snapshot) => setTransfersState(snapshot))
+        .catch(() => {});
+    }, 500);
+
+    return () => window.clearInterval(timer);
+  }, [nodeStatus?.state, hasActiveTransfers]);
 
   // Show an unobtrusive desktop notification when an incoming approval arrives in the background.
   useEffect(() => {
@@ -113,6 +157,26 @@ export function App() {
       }
     }
   }, [nodeStatus?.pendingConnectionRequests]);
+
+  // Show desktop notification when an incoming file transfer offer arrives while backgrounded.
+  useEffect(() => {
+    const pending = transfersState?.pendingIncoming ?? [];
+    for (const req of pending) {
+      if (notifiedTransferIds.current.has(req.transferId)) continue;
+      notifiedTransferIds.current.add(req.transferId);
+
+      if (
+        typeof document !== "undefined" &&
+        document.hidden &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        new Notification("SHADOWSHARE — Incoming File Transfer", {
+          body: `${req.fileName} from ${req.peerId.slice(0, 16)}... awaits your approval.`,
+        });
+      }
+    }
+  }, [transfersState?.pendingIncoming]);
 
   const handleStartNode = useCallback(async () => {
     setNetworkActionBusy(true);
@@ -244,7 +308,69 @@ export function App() {
     }
   }, []);
 
+  const handlePickFiles = useCallback(async (): Promise<LocalFileInfo[]> => {
+    const paths = await pickFilesNative();
+    if (paths.length === 0) return [];
+    return inspectLocalFiles(paths);
+  }, []);
+
+  const handleSendFile = useCallback(async (peerId: string, filePath: string) => {
+    setTransferError(null);
+    try {
+      await sendFileToPeer(peerId, filePath);
+      const snapshot = await getTransfersState();
+      setTransfersState(snapshot);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setTransferError(message);
+      throw err;
+    }
+  }, []);
+
+  const handleAcceptIncomingTransfer = useCallback(async (transferId: string) => {
+    setTransferActionBusy(true);
+    setTransferError(null);
+    try {
+      await acceptFileTransfer(transferId);
+      const snapshot = await getTransfersState();
+      setTransfersState(snapshot);
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransferActionBusy(false);
+    }
+  }, []);
+
+  const handleRejectIncomingTransfer = useCallback(async (transferId: string) => {
+    setTransferActionBusy(true);
+    setTransferError(null);
+    try {
+      await rejectFileTransfer(transferId);
+      const snapshot = await getTransfersState();
+      setTransfersState(snapshot);
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransferActionBusy(false);
+    }
+  }, []);
+
+  const handleCancelTransfer = useCallback(async (transferId: string) => {
+    setTransferActionBusy(true);
+    setTransferError(null);
+    try {
+      await cancelFileTransfer(transferId);
+      const snapshot = await getTransfersState();
+      setTransfersState(snapshot);
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransferActionBusy(false);
+    }
+  }, []);
+
   const activePendingRequest = nodeStatus?.pendingConnectionRequests[0] ?? null;
+  const activePendingTransfer = transfersState?.pendingIncoming[0] ?? null;
 
   const renderSection = () => {
     switch (activeSection) {
@@ -265,9 +391,29 @@ export function App() {
           />
         );
       case "send":
-        return <SendFilesPage onNavigate={setActiveSection} />;
+        return (
+          <SendFilesPage
+            nodeStatus={nodeStatus}
+            transfersState={transfersState}
+            transferError={transferError}
+            onPickFiles={handlePickFiles}
+            onSendFile={handleSendFile}
+            onCancelTransfer={handleCancelTransfer}
+            onNavigate={setActiveSection}
+          />
+        );
       case "downloads":
-        return <DownloadsPage onNavigate={setActiveSection} />;
+        return (
+          <DownloadsPage
+            transfersState={transfersState}
+            transferActionBusy={transferActionBusy}
+            transferError={transferError}
+            onAcceptIncoming={handleAcceptIncomingTransfer}
+            onRejectIncoming={handleRejectIncomingTransfer}
+            onCancelTransfer={handleCancelTransfer}
+            onNavigate={setActiveSection}
+          />
+        );
       case "network":
         return (
           <NetworkExplorerPage
@@ -311,6 +457,13 @@ export function App() {
           busy={approvalBusy}
           onAccept={handleAcceptRequest}
           onReject={handleRejectRequest}
+        />
+      ) : activePendingTransfer ? (
+        <IncomingTransferModal
+          request={activePendingTransfer}
+          busy={transferActionBusy}
+          onAccept={handleAcceptIncomingTransfer}
+          onReject={handleRejectIncomingTransfer}
         />
       ) : null}
     </AppShell>

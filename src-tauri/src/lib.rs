@@ -1,6 +1,7 @@
 mod commands;
 mod identity;
 mod network;
+mod transfer;
 
 use commands::identity::{create_local_identity, get_local_identity};
 use commands::network::{
@@ -10,13 +11,35 @@ use commands::network::{
     stop_local_network_discovery, stop_network_node,
 };
 use commands::system::get_app_runtime_info;
+use commands::transfer::{
+    accept_file_transfer, cancel_file_transfer, get_transfers_state, inspect_local_files,
+    reject_file_transfer, send_file_to_peer,
+};
 use network::node::NetworkManager;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(NetworkManager::new())
+        .setup(|app| {
+            let download_dir = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("ShadowShare"))
+                .join("ShadowShare");
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("ShadowShareData"));
+            let db_path = app_data_dir.join("shadowshare_transfers.db");
+
+            let manager = app.state::<NetworkManager>();
+            tauri::async_runtime::block_on(manager.configure_storage(download_dir, db_path));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_runtime_info,
             get_local_identity,
@@ -33,6 +56,12 @@ pub fn run() {
             get_pending_connection_requests,
             accept_connection_request,
             reject_connection_request,
+            inspect_local_files,
+            send_file_to_peer,
+            accept_file_transfer,
+            reject_file_transfer,
+            cancel_file_transfer,
+            get_transfers_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
