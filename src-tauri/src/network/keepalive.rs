@@ -18,10 +18,11 @@ use libp2p::{
     },
 };
 
-/// Keeps approved peer connections alive (`connection_keep_alive() == true`)
+/// Keeps approved peer connections and active infrastructure (relay/bootstrap) links alive
 /// while leaving unapproved/pending connections subject to Swarm idle timeout.
 pub struct ApprovedKeepAliveBehaviour {
     approved_peers: Arc<Mutex<HashSet<PeerId>>>,
+    infrastructure_peers: Arc<Mutex<HashSet<PeerId>>>,
     pending_events: VecDeque<ToSwarm<Infallible, bool>>,
 }
 
@@ -35,6 +36,7 @@ impl ApprovedKeepAliveBehaviour {
     pub fn new() -> Self {
         Self {
             approved_peers: Arc::new(Mutex::new(HashSet::new())),
+            infrastructure_peers: Arc::new(Mutex::new(HashSet::new())),
             pending_events: VecDeque::new(),
         }
     }
@@ -47,18 +49,40 @@ impl ApprovedKeepAliveBehaviour {
                 set.remove(&peer_id);
             }
         }
+        let effective = self.is_kept_alive(&peer_id);
         self.pending_events.push_back(ToSwarm::NotifyHandler {
             peer_id,
             handler: NotifyHandler::Any,
-            event: approved,
+            event: effective,
         });
     }
 
-    fn is_approved(&self, peer_id: &PeerId) -> bool {
+    pub fn set_infrastructure(&mut self, peer_id: PeerId, active: bool) {
+        if let Ok(mut set) = self.infrastructure_peers.lock() {
+            if active {
+                set.insert(peer_id);
+            } else {
+                set.remove(&peer_id);
+            }
+        }
+        let effective = self.is_kept_alive(&peer_id);
+        self.pending_events.push_back(ToSwarm::NotifyHandler {
+            peer_id,
+            handler: NotifyHandler::Any,
+            event: effective,
+        });
+    }
+
+    fn is_kept_alive(&self, peer_id: &PeerId) -> bool {
         self.approved_peers
             .lock()
             .map(|set| set.contains(peer_id))
             .unwrap_or(false)
+            || self
+                .infrastructure_peers
+                .lock()
+                .map(|set| set.contains(peer_id))
+                .unwrap_or(false)
     }
 }
 
@@ -75,8 +99,9 @@ impl NetworkBehaviour for ApprovedKeepAliveBehaviour {
     ) -> Result<THandler<Self>, ConnectionDenied> {
         Ok(KeepAliveHandler {
             peer_id: peer,
-            approved: self.is_approved(&peer),
+            keep_alive: self.is_kept_alive(&peer),
             approved_peers: Arc::clone(&self.approved_peers),
+            infrastructure_peers: Arc::clone(&self.infrastructure_peers),
         })
     }
 
@@ -90,8 +115,9 @@ impl NetworkBehaviour for ApprovedKeepAliveBehaviour {
     ) -> Result<THandler<Self>, ConnectionDenied> {
         Ok(KeepAliveHandler {
             peer_id: peer,
-            approved: self.is_approved(&peer),
+            keep_alive: self.is_kept_alive(&peer),
             approved_peers: Arc::clone(&self.approved_peers),
+            infrastructure_peers: Arc::clone(&self.infrastructure_peers),
         })
     }
 
@@ -117,8 +143,9 @@ impl NetworkBehaviour for ApprovedKeepAliveBehaviour {
 #[derive(Clone)]
 pub struct KeepAliveHandler {
     peer_id: PeerId,
-    approved: bool,
+    keep_alive: bool,
     approved_peers: Arc<Mutex<HashSet<PeerId>>>,
+    infrastructure_peers: Arc<Mutex<HashSet<PeerId>>>,
 }
 
 impl ConnectionHandler for KeepAliveHandler {
@@ -133,14 +160,19 @@ impl ConnectionHandler for KeepAliveHandler {
         SubstreamProtocol::new(DeniedUpgrade, ())
     }
 
-    fn on_behaviour_event(&mut self, approved: Self::FromBehaviour) {
-        self.approved = approved;
+    fn on_behaviour_event(&mut self, keep_alive: Self::FromBehaviour) {
+        self.keep_alive = keep_alive;
     }
 
     fn connection_keep_alive(&self) -> bool {
-        self.approved
+        self.keep_alive
             || self
                 .approved_peers
+                .lock()
+                .map(|set| set.contains(&self.peer_id))
+                .unwrap_or(false)
+            || self
+                .infrastructure_peers
                 .lock()
                 .map(|set| set.contains(&self.peer_id))
                 .unwrap_or(false)

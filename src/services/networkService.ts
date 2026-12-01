@@ -81,3 +81,36 @@ export async function rejectConnectionRequest(
   ensureTauriRuntime();
   return invoke<NetworkNodeStatus>("reject_connection_request", { requestId });
 }
+
+export async function configureInternetInfrastructure(
+  bootstrapAddrs: string[],
+  relayAddrs: string[],
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("configure_internet_infrastructure", {
+    bootstrapAddrs,
+    relayAddrs,
+  });
+}
+
+export async function enableInternetConnectivity(): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("enable_internet_connectivity");
+}
+
+export async function disableInternetConnectivity(): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("disable_internet_connectivity");
+}
+
+export async function lookupInternetPeer(
+  target: string,
+): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("lookup_internet_peer", { target });
+}
+
+export async function refreshInternetConnectivity(): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("refresh_internet_connectivity");
+}

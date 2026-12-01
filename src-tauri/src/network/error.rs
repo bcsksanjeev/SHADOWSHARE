@@ -34,7 +34,7 @@ impl fmt::Display for NetworkError {
             }
             Self::PeerNotDiscovered(peer_id) => write!(
                 f,
-                "No discovered LAN address available for peer {peer_id} (peer may have expired)."
+                "No discovered LAN, internet, or relayed address available for peer {peer_id} (peer may have expired)."
             ),
             Self::DuplicateConnection(msg) => write!(f, "{msg}"),
             Self::ApprovalRequestNotFound(id) => {

@@ -1,6 +1,7 @@
 pub mod behaviour;
 pub mod error;
 pub mod events;
+pub mod internet;
 pub mod keepalive;
 pub mod logging;
 pub mod mdns_discovery;

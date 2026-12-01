@@ -20,15 +20,26 @@ export function beginStatusMutation(tracker: SyncTrackerState): number {
 }
 
 export function normalizeNodeStatus(status: NetworkNodeStatus): NetworkNodeStatus {
-  if (status.discoveryState !== "Active" || status.state !== "Running") {
+  if (status.state !== "Running") {
     return {
       ...status,
       discoveredPeers: [],
     };
   }
 
+  const lanActive = status.discoveryState === "Active";
+  const internetActive = status.internetStatus?.enabled ?? false;
+
   const byPeer = new Map<string, DiscoveredPeerInfo>();
   for (const peer of status.discoveredPeers) {
+    const source = peer.discoverySource ?? "LanMdns";
+    if (source === "LanMdns" && !lanActive) {
+      continue;
+    }
+    if (source === "InternetDht" && !internetActive) {
+      continue;
+    }
+
     const existing = byPeer.get(peer.peerId);
     if (!existing) {
       byPeer.set(peer.peerId, {

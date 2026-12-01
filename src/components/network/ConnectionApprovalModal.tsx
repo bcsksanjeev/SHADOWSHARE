@@ -100,7 +100,23 @@ export function ConnectionApprovalModal({
           </div>
 
           <div className="info-row">
-            <span className="info-key">Local Network Address</span>
+            <span className="info-key">Connection Route</span>
+            <StatusBadge
+              label={
+                request.remoteAddress.includes("/p2p-circuit")
+                  ? "Relayed (Circuit Relay v2)"
+                  : "Direct P2P"
+              }
+              tone={
+                request.remoteAddress.includes("/p2p-circuit")
+                  ? "gold"
+                  : "purple"
+              }
+            />
+          </div>
+
+          <div className="info-row">
+            <span className="info-key">Remote Multiaddress</span>
             <span
               className="info-value"
               style={{

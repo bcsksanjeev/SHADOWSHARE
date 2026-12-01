@@ -11,6 +11,8 @@ interface TopBarProps {
 export function TopBar({ currentItem, appVersion, nodeStatus }: TopBarProps) {
   const isRunning = nodeStatus?.state === "Running";
   const discoveryActive = nodeStatus?.discoveryState === "Active";
+  const internetEnabled = Boolean(nodeStatus?.internetStatus?.enabled);
+  const reachability = nodeStatus?.internetStatus?.reachability ?? "Unknown";
   const discoveredCount = nodeStatus?.discoveredPeers.length ?? 0;
   const peerCount = nodeStatus?.connectedPeers ?? 0;
 
@@ -22,16 +24,30 @@ export function TopBar({ currentItem, appVersion, nodeStatus }: TopBarProps) {
       </div>
 
       <div className="topbar-meta">
-        <StatusBadge label={`v${appVersion} • Stage 2.5`} tone="gold" />
+        <StatusBadge label={`v${appVersion} • Stage 2.6`} tone="gold" />
         <StatusBadge
           label={
             isRunning
               ? nodeStatus?.listenMode === "LocalNetwork"
-                ? "LAN Listening"
+                ? "Node Listening"
                 : "Loopback"
               : "Node Stopped"
           }
           tone={isRunning ? "purple" : "neutral"}
+        />
+        <StatusBadge
+          label={
+            internetEnabled
+              ? `Internet: ${reachability}`
+              : "Internet: Off"
+          }
+          tone={
+            internetEnabled
+              ? reachability === "Public"
+                ? "purple"
+                : "gold"
+              : "neutral"
+          }
         />
         <StatusBadge
           label={

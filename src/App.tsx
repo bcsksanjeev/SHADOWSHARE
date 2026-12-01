@@ -11,9 +11,14 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { getLocalIdentity } from "./services/identityService";
 import {
   acceptConnectionRequest,
+  configureInternetInfrastructure,
   connectToPeer,
+  disableInternetConnectivity,
   disconnectFromPeer,
+  enableInternetConnectivity,
   getNetworkNodeStatus,
+  lookupInternetPeer,
+  refreshInternetConnectivity,
   rejectConnectionRequest,
   startLocalNetworkDiscovery,
   startNetworkNode,
@@ -247,6 +252,14 @@ export function App() {
             ...prev,
             discoveryState: "Inactive",
             discoveredPeers: [],
+            internetStatus: prev.internetStatus
+              ? {
+                  ...prev.internetStatus,
+                  enabled: false,
+                  publicAddresses: [],
+                  shareablePeerAddresses: [],
+                }
+              : prev.internetStatus,
           }
         : prev,
     );
@@ -293,12 +306,97 @@ export function App() {
         ? {
             ...prev,
             discoveryState: "Inactive",
-            discoveredPeers: [],
+            discoveredPeers: prev.discoveredPeers.filter(
+              (p) => (p.discoverySource ?? "LanMdns") !== "LanMdns",
+            ),
           }
         : prev,
     );
     try {
       const status = await stopLocalNetworkDiscovery();
+      commitNodeStatus(status, { isMutation: true });
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNetworkActionBusy(false);
+    }
+  }, [commitNodeStatus]);
+
+  const handleEnableInternet = useCallback(async () => {
+    setNetworkActionBusy(true);
+    setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
+    try {
+      const status = await enableInternetConnectivity();
+      commitNodeStatus(status, { isMutation: true });
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNetworkActionBusy(false);
+    }
+  }, [commitNodeStatus]);
+
+  const handleDisableInternet = useCallback(async () => {
+    setNetworkActionBusy(true);
+    setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
+    try {
+      const status = await disableInternetConnectivity();
+      commitNodeStatus(status, { isMutation: true });
+    } catch (err) {
+      setNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNetworkActionBusy(false);
+    }
+  }, [commitNodeStatus]);
+
+  const handleConfigureInfrastructure = useCallback(
+    async (bootstrapAddrs: string[], relayAddrs: string[]) => {
+      setNetworkActionBusy(true);
+      setNetworkError(null);
+      beginStatusMutation(syncTrackerRef.current);
+      try {
+        const status = await configureInternetInfrastructure(
+          bootstrapAddrs,
+          relayAddrs,
+        );
+        commitNodeStatus(status, { isMutation: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setNetworkError(msg);
+        throw err;
+      } finally {
+        setNetworkActionBusy(false);
+      }
+    },
+    [commitNodeStatus],
+  );
+
+  const handleLookupInternetPeer = useCallback(
+    async (target: string) => {
+      setNetworkActionBusy(true);
+      setNetworkError(null);
+      beginStatusMutation(syncTrackerRef.current);
+      try {
+        const status = await lookupInternetPeer(target);
+        commitNodeStatus(status, { isMutation: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setNetworkError(msg);
+        throw err;
+      } finally {
+        setNetworkActionBusy(false);
+      }
+    },
+    [commitNodeStatus],
+  );
+
+  const handleRefreshInternet = useCallback(async () => {
+    setNetworkActionBusy(true);
+    setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
+    try {
+      const status = await refreshInternetConnectivity();
       commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
@@ -518,6 +616,11 @@ export function App() {
             onStopNode={handleStopNode}
             onStartDiscovery={handleStartDiscovery}
             onStopDiscovery={handleStopDiscovery}
+            onEnableInternet={handleEnableInternet}
+            onDisableInternet={handleDisableInternet}
+            onConfigureInfrastructure={handleConfigureInfrastructure}
+            onLookupInternetPeer={handleLookupInternetPeer}
+            onRefreshInternet={handleRefreshInternet}
             onConnectPeer={handleConnectPeer}
             onDisconnectPeer={handleDisconnectPeer}
             onNavigate={handleSelectSection}

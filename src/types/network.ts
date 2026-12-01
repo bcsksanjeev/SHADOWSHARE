@@ -9,12 +9,67 @@ export type PeerConnectionState =
   | "Rejected"
   | "Failed";
 
+export type PeerDiscoverySource =
+  | "LanMdns"
+  | "InternetDht"
+  | "Manual"
+  | "RelayDirectory";
+
+export type InternetReachability =
+  | "Unknown"
+  | "Public"
+  | "BehindNat"
+  | "RestrictiveNat";
+
+export type ConnectionRouteType = "Direct" | "Relayed" | "UpgradedDirect";
+
+export type NatTraversalState =
+  | "None"
+  | "AttemptingHolePunch"
+  | "DirectEstablished"
+  | "HolePunchFailedFallbackRelay";
+
+export type InfrastructureStatus =
+  | "Configured"
+  | "Connecting"
+  | "Connected"
+  | "Reserved"
+  | "Failed";
+
+export interface InfrastructurePeerStatus {
+  address: string;
+  peerId: string;
+  status: InfrastructureStatus;
+  reservedCircuitAddr: string | null;
+  lastError: string | null;
+}
+
+export interface InternetConnectivitySnapshot {
+  enabled: boolean;
+  reachability: InternetReachability;
+  reachabilityConfidence: number;
+  autonatDiagnostics: string | null;
+  publicAddresses: string[];
+  shareablePeerAddresses: string[];
+  dhtStatus: string;
+  natTraversalSummary: string;
+  configuredBootstrapAddrs: string[];
+  configuredRelayAddrs: string[];
+  bootstrapPeers: InfrastructurePeerStatus[];
+  relayPeers: InfrastructurePeerStatus[];
+  lastLookupError: string | null;
+}
+
 export interface DiscoveredPeerInfo {
   peerId: string;
   addresses: string[];
   firstDiscoveredAtMs: number;
   lastDiscoveredAtMs: number;
   isConnected: boolean;
+  discoverySource?: PeerDiscoverySource;
+  hasDirectAddress?: boolean;
+  hasRelayedAddress?: boolean;
+  expiresAtMs?: number | null;
 }
 
 export interface ConnectedPeerInfo {
@@ -24,6 +79,9 @@ export interface ConnectedPeerInfo {
   connectedAtMs: number;
   durationSeconds: number;
   state: PeerConnectionState;
+  routeType?: ConnectionRouteType;
+  natTraversalState?: NatTraversalState;
+  natDiagnostics?: string | null;
 }
 
 export interface PeerConnectionAttemptInfo {
@@ -103,4 +161,5 @@ export interface NetworkNodeStatus {
   pingStatus: string;
   uptimeSeconds: number | null;
   lastError: string | null;
+  internetStatus?: InternetConnectivitySnapshot;
 }

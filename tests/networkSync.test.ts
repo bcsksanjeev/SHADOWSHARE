@@ -138,3 +138,63 @@ test("normalizeNodeStatus deduplicates duplicate peer entries and strips peers w
     "/ip4/10.0.0.6/tcp/42943",
   ]);
 });
+
+test("stopping LAN mDNS preserves Internet DHT and Manual peers in normalizeNodeStatus", () => {
+  const tracker = createSyncTracker();
+  const status = makeStatus({
+    statusVersion: 12,
+    discoveryState: "Inactive",
+    internetStatus: {
+      enabled: true,
+      reachability: "BehindNat",
+      reachabilityConfidence: 2,
+      autonatDiagnostics: null,
+      publicAddresses: [],
+      shareablePeerAddresses: [],
+      dhtStatus: "Bootstrapped",
+      natTraversalSummary: "Relay active",
+      configuredBootstrapAddrs: [],
+      configuredRelayAddrs: [],
+      bootstrapPeers: [],
+      relayPeers: [],
+      lastLookupError: null,
+    },
+    discoveredPeers: [
+      {
+        peerId: "12D3KooWLanOnly",
+        addresses: ["/ip4/192.168.1.9/tcp/41000"],
+        firstDiscoveredAtMs: 1000,
+        lastDiscoveredAtMs: 2000,
+        isConnected: false,
+        discoverySource: "LanMdns",
+      },
+      {
+        peerId: "12D3KooWSingaporeDht",
+        addresses: ["/ip4/203.0.113.50/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/12D3KooWSingaporeDht"],
+        firstDiscoveredAtMs: 1500,
+        lastDiscoveredAtMs: 2500,
+        isConnected: false,
+        discoverySource: "InternetDht",
+        hasDirectAddress: false,
+        hasRelayedAddress: true,
+      },
+      {
+        peerId: "12D3KooWManualPeer",
+        addresses: ["/ip4/198.51.100.25/tcp/4001/p2p/12D3KooWManualPeer"],
+        firstDiscoveredAtMs: 1600,
+        lastDiscoveredAtMs: 2600,
+        isConnected: false,
+        discoverySource: "Manual",
+        hasDirectAddress: true,
+        hasRelayedAddress: false,
+      },
+    ],
+  });
+
+  const updated = applyNodeStatusUpdate(tracker, null, status, { isMutation: false });
+  assert.equal(updated.nextStatus?.discoveredPeers.length, 2);
+  assert.deepEqual(
+    updated.nextStatus?.discoveredPeers.map((p) => p.peerId),
+    ["12D3KooWSingaporeDht", "12D3KooWManualPeer"],
+  );
+});

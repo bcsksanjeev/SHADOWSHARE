@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use libp2p::{
-    PeerId, StreamProtocol, identify, ping,
+    PeerId, StreamProtocol, autonat, dcutr, identify, kad, ping, relay,
     request_response::{self, ProtocolSupport},
     swarm::NetworkBehaviour,
 };
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::transfer::stream_behaviour::FileStreamBehaviour;
 
+use super::internet::{INTERNET_PRESENCE_TTL_SECS, SHADOWSHARE_KAD_PROTOCOL};
 use super::keepalive::ApprovedKeepAliveBehaviour;
 pub use super::mdns_discovery::{MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, ShadowMdnsBehaviour};
 
@@ -77,13 +78,17 @@ pub fn build_mdns_behaviour(
     )
 }
 
-/// Core libp2p network behaviour for SHADOWSHARE Stage 2.5.1.
+/// Core libp2p network behaviour for SHADOWSHARE Stage 2.6 (LAN mDNS + Internet DHT/AutoNAT/DCUtR/Relay).
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 pub struct ShadowBehaviour {
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub mdns: ShadowMdnsBehaviour,
+    pub kad: kad::Behaviour<kad::store::MemoryStore>,
+    pub autonat: autonat::Behaviour,
+    pub dcutr: dcutr::Behaviour,
+    pub relay_client: relay::client::Behaviour,
     pub approval: request_response::json::Behaviour<ApprovalRequest, ApprovalResponse>,
     pub peer_control: request_response::json::Behaviour<PeerControlMessage, PeerControlAck>,
     pub file_stream: FileStreamBehaviour,
@@ -91,17 +96,22 @@ pub struct ShadowBehaviour {
 }
 
 impl ShadowBehaviour {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_public_key: PublicKey,
+        relay_client: relay::client::Behaviour,
         enable_mdns: bool,
         initial_generation: u64,
         approval_timeout: Duration,
         mdns_ttl: Duration,
         mdns_query_interval: Duration,
+        autonat_only_global_ips: bool,
+        autonat_boot_delay: Duration,
     ) -> Result<Self, String> {
         let local_peer_id = local_public_key.to_peer_id();
         let identify_config =
-            identify::Config::new("/shadowshare/0.1.0".to_string(), local_public_key);
+            identify::Config::new("/shadowshare/0.1.0".to_string(), local_public_key)
+                .with_push_listen_addr_updates(true);
 
         let mdns_behaviour = build_mdns_behaviour(
             local_peer_id,
@@ -110,6 +120,26 @@ impl ShadowBehaviour {
             mdns_ttl,
             mdns_query_interval,
         )?;
+
+        let mut kad_config = kad::Config::new(StreamProtocol::new(SHADOWSHARE_KAD_PROTOCOL));
+        kad_config.set_record_ttl(Some(Duration::from_secs(INTERNET_PRESENCE_TTL_SECS)));
+        kad_config.set_query_timeout(Duration::from_secs(15));
+        let mut kad_behaviour = kad::Behaviour::with_config(
+            local_peer_id,
+            kad::store::MemoryStore::new(local_peer_id),
+            kad_config,
+        );
+        kad_behaviour.set_mode(Some(kad::Mode::Client));
+
+        let autonat_config = autonat::Config {
+            only_global_ips: autonat_only_global_ips,
+            boot_delay: autonat_boot_delay,
+            retry_interval: Duration::from_secs(10),
+            refresh_interval: Duration::from_secs(120),
+            ..Default::default()
+        };
+        let autonat_behaviour = autonat::Behaviour::new(local_peer_id, autonat_config);
+        let dcutr_behaviour = dcutr::Behaviour::new(local_peer_id);
 
         let request_timeout = approval_timeout + Duration::from_secs(15);
         let approval = request_response::json::Behaviour::new(
@@ -136,6 +166,10 @@ impl ShadowBehaviour {
             identify: identify::Behaviour::new(identify_config),
             ping: ping::Behaviour::new(ping_config),
             mdns: mdns_behaviour,
+            kad: kad_behaviour,
+            autonat: autonat_behaviour,
+            dcutr: dcutr_behaviour,
+            relay_client,
             approval,
             peer_control,
             file_stream: FileStreamBehaviour::new(),
