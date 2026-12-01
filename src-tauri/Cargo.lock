@@ -4951,6 +4951,8 @@ name = "shadowshare"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "hickory-proto",
+ "if-addrs",
  "keyring",
  "libp2p",
  "libp2p-identity",
@@ -4958,6 +4960,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2 0.5.10",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

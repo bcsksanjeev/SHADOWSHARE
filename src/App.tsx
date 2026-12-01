@@ -35,6 +35,12 @@ import type { NavSectionId } from "./types/navigation";
 import type { NetworkNodeStatus } from "./types/network";
 import type { AppRuntimeInfo } from "./types/system";
 import type { LocalFileInfo, TransfersSnapshot } from "./types/transfer";
+import {
+  applyNodeStatusUpdate,
+  beginStatusMutation,
+  createSyncTracker,
+  type SyncTrackerState,
+} from "./utils/networkSync";
 
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSectionId>("dashboard");
@@ -56,6 +62,21 @@ export function App() {
   const [transferError, setTransferError] = useState<string | null>(null);
   const notifiedRequestIds = useRef<Set<string>>(new Set());
   const notifiedTransferIds = useRef<Set<string>>(new Set());
+  const syncTrackerRef = useRef<SyncTrackerState>(createSyncTracker());
+
+  const commitNodeStatus = useCallback(
+    (
+      incoming: NetworkNodeStatus,
+      options: { isMutation: boolean; pollStartedAtMutationSeq?: number },
+    ) => {
+      setNodeStatus(
+        (prev) =>
+          applyNodeStatusUpdate(syncTrackerRef.current, prev, incoming, options)
+            .nextStatus,
+      );
+    },
+    [],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -84,7 +105,7 @@ export function App() {
     getNetworkNodeStatus()
       .then((status) => {
         if (mounted) {
-          setNodeStatus(status);
+          commitNodeStatus(status, { isMutation: false });
           setNetworkError(null);
         }
       })
@@ -106,7 +127,7 @@ export function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [commitNodeStatus]);
 
   const hasActiveTransfers =
     (transfersState?.pendingIncoming.length ?? 0) > 0 ||
@@ -117,13 +138,19 @@ export function App() {
     if (nodeStatus?.state !== "Running") return;
 
     const timer = window.setInterval(() => {
+      const pollStartedSeq = syncTrackerRef.current.mutationSeq;
       getNetworkNodeStatus()
-        .then((status) => setNodeStatus(status))
+        .then((status) =>
+          commitNodeStatus(status, {
+            isMutation: false,
+            pollStartedAtMutationSeq: pollStartedSeq,
+          }),
+        )
         .catch(() => {});
-    }, 1000);
+    }, 600);
 
     return () => window.clearInterval(timer);
-  }, [nodeStatus?.state]);
+  }, [nodeStatus?.state, commitNodeStatus]);
 
   // Poll transfer requests, live chunk progress, speed, ETA, and history updates.
   useEffect(() => {
@@ -181,78 +208,113 @@ export function App() {
   const handleStartNode = useCallback(async () => {
     setNetworkActionBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await startNetworkNode();
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
       try {
+        const pollStartedSeq = syncTrackerRef.current.mutationSeq;
         const latest = await getNetworkNodeStatus();
-        setNodeStatus(latest);
+        commitNodeStatus(latest, {
+          isMutation: false,
+          pollStartedAtMutationSeq: pollStartedSeq,
+        });
       } catch {
         // Ignore secondary status fetch error
       }
     } finally {
       setNetworkActionBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleStopNode = useCallback(async () => {
     setNetworkActionBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
+    setNodeStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            discoveryState: "Inactive",
+            discoveredPeers: [],
+          }
+        : prev,
+    );
     try {
       const status = await stopNetworkNode();
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
     } finally {
       setNetworkActionBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleStartDiscovery = useCallback(async () => {
     setNetworkActionBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await startLocalNetworkDiscovery();
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
       try {
+        const pollStartedSeq = syncTrackerRef.current.mutationSeq;
         const latest = await getNetworkNodeStatus();
-        setNodeStatus(latest);
+        commitNodeStatus(latest, {
+          isMutation: false,
+          pollStartedAtMutationSeq: pollStartedSeq,
+        });
       } catch {
         // Ignore secondary status fetch error
       }
     } finally {
       setNetworkActionBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleStopDiscovery = useCallback(async () => {
     setNetworkActionBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
+    setNodeStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            discoveryState: "Inactive",
+            discoveredPeers: [],
+          }
+        : prev,
+    );
     try {
       const status = await stopLocalNetworkDiscovery();
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
     } finally {
       setNetworkActionBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleConnectPeer = useCallback(async (peerId: string) => {
     setConnectingPeerIds((prev) => ({ ...prev, [peerId]: true }));
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await connectToPeer(peerId);
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
       try {
+        const pollStartedSeq = syncTrackerRef.current.mutationSeq;
         const latest = await getNetworkNodeStatus();
-        setNodeStatus(latest);
+        commitNodeStatus(latest, {
+          isMutation: false,
+          pollStartedAtMutationSeq: pollStartedSeq,
+        });
       } catch {
         // Ignore secondary status fetch error
       }
@@ -263,14 +325,15 @@ export function App() {
         return next;
       });
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleDisconnectPeer = useCallback(async (peerId: string) => {
     setConnectingPeerIds((prev) => ({ ...prev, [peerId]: true }));
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await disconnectFromPeer(peerId);
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -280,33 +343,35 @@ export function App() {
         return next;
       });
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleAcceptRequest = useCallback(async (requestId: string) => {
     setApprovalBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await acceptConnectionRequest(requestId);
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
     } finally {
       setApprovalBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handleRejectRequest = useCallback(async (requestId: string) => {
     setApprovalBusy(true);
     setNetworkError(null);
+    beginStatusMutation(syncTrackerRef.current);
     try {
       const status = await rejectConnectionRequest(requestId);
-      setNodeStatus(status);
+      commitNodeStatus(status, { isMutation: true });
     } catch (err) {
       setNetworkError(err instanceof Error ? err.message : String(err));
     } finally {
       setApprovalBusy(false);
     }
-  }, []);
+  }, [commitNodeStatus]);
 
   const handlePickFiles = useCallback(async (): Promise<LocalFileInfo[]> => {
     const paths = await pickFilesNative();

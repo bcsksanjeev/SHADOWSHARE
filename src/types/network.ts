@@ -50,6 +50,8 @@ export interface ConnectionLifecycleLog {
   localPeerId: string;
   remotePeerId: string | null;
   connectionId: string | null;
+  remoteAddress?: string | null;
+  discoveryGeneration?: number | null;
   eventType: string;
   connectionState: string;
   requestId: string | null;
@@ -61,6 +63,8 @@ export interface ConnectionLifecycleLog {
 export interface DiscoveredPeersSnapshot {
   localPeerId: string | null;
   discoveryState: DiscoveryState;
+  discoveryGeneration: number;
+  statusVersion: number;
   discoveredPeers: DiscoveredPeerInfo[];
   discoveryError: string | null;
 }
@@ -83,6 +87,8 @@ export interface NetworkNodeStatus {
   listeningAddresses: string[];
   isListening: boolean;
   discoveryState: DiscoveryState;
+  discoveryGeneration: number;
+  statusVersion: number;
   discoveryError: string | null;
   discoveredPeers: DiscoveredPeerInfo[];
   connectedPeers: number;

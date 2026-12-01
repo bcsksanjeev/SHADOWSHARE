@@ -25,8 +25,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libp2p-identity = { version = "0.2", features = ["ed25519", "peerid", "rand"] }
 libp2p = { version = "0.56", default-features = false, features = ["ed25519", "identify", "json", "macros", "mdns", "noise", "ping", "request-response", "tcp", "tokio", "yamux"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net"] }
 futures = "0.3"
+hickory-proto = { version = "0.25", default-features = false, features = ["mdns"] }
+if-addrs = "0.15"
+socket2 = { version = "0.5", features = ["all"] }
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 

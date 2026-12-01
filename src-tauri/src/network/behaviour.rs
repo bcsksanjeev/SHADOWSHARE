@@ -1,10 +1,9 @@
 use std::time::Duration;
 
 use libp2p::{
-    PeerId, StreamProtocol, identify, mdns, ping,
+    PeerId, StreamProtocol, identify, ping,
     request_response::{self, ProtocolSupport},
     swarm::NetworkBehaviour,
-    swarm::behaviour::toggle::Toggle,
 };
 use libp2p_identity::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -12,11 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::transfer::stream_behaviour::FileStreamBehaviour;
 
 use super::keepalive::ApprovedKeepAliveBehaviour;
+pub use super::mdns_discovery::{MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, ShadowMdnsBehaviour};
 
 pub const APPROVAL_PROTOCOL: &str = "/shadowshare/connection-approval/1.0.0";
 pub const PEER_CONTROL_PROTOCOL: &str = "/shadowshare/peer-control/1.0.0";
-pub const MDNS_RECORD_TTL: Duration = Duration::from_secs(15);
-pub const MDNS_QUERY_INTERVAL: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,7 +33,10 @@ pub enum ApprovalResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PeerControlMessage {
-    DiscoveryWithdrawn,
+    DiscoveryWithdrawn {
+        #[serde(default)]
+        generation: Option<u64>,
+    },
     TransferOffer {
         transfer_id: String,
         file_name: String,
@@ -62,25 +63,27 @@ pub struct PeerControlAck {
 
 pub fn build_mdns_behaviour(
     local_peer_id: PeerId,
+    enabled: bool,
+    initial_generation: u64,
     ttl: Duration,
     query_interval: Duration,
-) -> Result<mdns::tokio::Behaviour, String> {
-    let config = mdns::Config {
+) -> Result<ShadowMdnsBehaviour, String> {
+    ShadowMdnsBehaviour::new(
+        local_peer_id,
+        enabled,
+        initial_generation,
         ttl,
         query_interval,
-        enable_ipv6: false,
-    };
-    mdns::tokio::Behaviour::new(config, local_peer_id)
-        .map_err(|err| format!("Failed to initialize mDNS discovery: {err}"))
+    )
 }
 
-/// Core libp2p network behaviour for SHADOWSHARE Stage 2.5.
+/// Core libp2p network behaviour for SHADOWSHARE Stage 2.5.1.
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 pub struct ShadowBehaviour {
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
-    pub mdns: Toggle<mdns::tokio::Behaviour>,
+    pub mdns: ShadowMdnsBehaviour,
     pub approval: request_response::json::Behaviour<ApprovalRequest, ApprovalResponse>,
     pub peer_control: request_response::json::Behaviour<PeerControlMessage, PeerControlAck>,
     pub file_stream: FileStreamBehaviour,
@@ -91,6 +94,7 @@ impl ShadowBehaviour {
     pub fn new(
         local_public_key: PublicKey,
         enable_mdns: bool,
+        initial_generation: u64,
         approval_timeout: Duration,
         mdns_ttl: Duration,
         mdns_query_interval: Duration,
@@ -99,15 +103,13 @@ impl ShadowBehaviour {
         let identify_config =
             identify::Config::new("/shadowshare/0.1.0".to_string(), local_public_key);
 
-        let mdns_behaviour = if enable_mdns {
-            Toggle::from(Some(build_mdns_behaviour(
-                local_peer_id,
-                mdns_ttl,
-                mdns_query_interval,
-            )?))
-        } else {
-            Toggle::from(None)
-        };
+        let mdns_behaviour = build_mdns_behaviour(
+            local_peer_id,
+            enable_mdns,
+            initial_generation,
+            mdns_ttl,
+            mdns_query_interval,
+        )?;
 
         let request_timeout = approval_timeout + Duration::from_secs(15);
         let approval = request_response::json::Behaviour::new(

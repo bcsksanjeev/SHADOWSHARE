@@ -11,11 +11,10 @@ use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, SwarmBuilder,
     core::ConnectedPoint,
-    mdns, noise,
+    noise,
     request_response::{self, OutboundRequestId, ResponseChannel},
     swarm::{
         ConnectionId, SwarmEvent,
-        behaviour::toggle::Toggle,
         dial_opts::{DialOpts, PeerCondition},
     },
     tcp, yamux,
@@ -38,7 +37,7 @@ use crate::transfer::{
 
 use super::behaviour::{
     ApprovalRequest, ApprovalResponse, MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, PeerControlAck,
-    PeerControlMessage, ShadowBehaviour, ShadowBehaviourEvent, build_mdns_behaviour,
+    PeerControlMessage, ShadowBehaviour, ShadowBehaviourEvent,
 };
 use super::error::NetworkError;
 use super::events::{
@@ -46,6 +45,7 @@ use super::events::{
     verify_expected_peer_id,
 };
 use super::logging::ConnectionLifecycleLog;
+use super::mdns_discovery::ShadowMdnsEvent;
 use super::state::{
     ConnectedPeersSnapshot, DiscoveredPeersSnapshot, DiscoveryState, ListenMode, NetworkNodeStatus,
     NodeLifecycleState, PeerConnectionState, PendingRequestsSnapshot,
@@ -58,6 +58,10 @@ pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn next_discovery_generation(current: u64) -> u64 {
+    current.saturating_add(1).max(current_epoch_ms())
+}
 
 enum SwarmCommand {
     DialPeer {
@@ -79,6 +83,7 @@ enum SwarmCommand {
     },
     SetDiscovery {
         enabled: bool,
+        generation: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
     SendPeerControl {
@@ -221,6 +226,7 @@ struct NetworkInner {
     state: NodeLifecycleState,
     listen_mode: Option<ListenMode>,
     discovery_state: DiscoveryState,
+    discovery_generation: u64,
     local_peer_id: Option<String>,
     telemetry: Arc<StdMutex<RuntimeTelemetry>>,
     transfers: Arc<StdMutex<TransferRegistry>>,
@@ -243,6 +249,7 @@ impl Default for NetworkInner {
             state: NodeLifecycleState::Stopped,
             listen_mode: None,
             discovery_state: DiscoveryState::Inactive,
+            discovery_generation: 0,
             local_peer_id: None,
             telemetry: Arc::new(StdMutex::new(RuntimeTelemetry::default())),
             transfers: Arc::new(StdMutex::new(TransferRegistry::default())),
@@ -361,7 +368,7 @@ impl NetworkManager {
         identity_service: &IdentityService<S>,
     ) -> Result<NetworkNodeStatus, String> {
         let toggle_cmd = {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
             if guard.state == NodeLifecycleState::Running
                 && guard.listen_mode == Some(ListenMode::LocalNetwork)
                 && guard.task_handle.as_ref().is_some_and(|h| !h.is_finished())
@@ -369,17 +376,20 @@ impl NetworkManager {
                 if guard.discovery_state == DiscoveryState::Active {
                     return Ok(build_status_snapshot(&guard));
                 }
-                guard.command_tx.clone()
+                let next_gen = next_discovery_generation(guard.discovery_generation);
+                guard.discovery_generation = next_gen;
+                guard.command_tx.clone().map(|tx| (tx, next_gen))
             } else {
                 None
             }
         };
 
-        if let Some(cmd_tx) = toggle_cmd {
+        if let Some((cmd_tx, next_gen)) = toggle_cmd {
             let (reply_tx, reply_rx) = oneshot::channel();
             if cmd_tx
                 .send(SwarmCommand::SetDiscovery {
                     enabled: true,
+                    generation: next_gen,
                     reply: reply_tx,
                 })
                 .await
@@ -408,18 +418,36 @@ impl NetworkManager {
     }
 
     /// Stops mDNS advertising & discovery WITHOUT closing existing approved peer connections.
-    /// Notifies connected peers (`DiscoveryWithdrawn`) so they remove this node from their
-    /// discovered list immediately, and relies on short mDNS TTL as fallback for unconnected peers.
+    /// Sends RFC 6762 goodbye (`TTL = 0`) + `PeerControlMessage::DiscoveryWithdrawn` with the
+    /// active discovery generation, and clears local discovered state immediately.
     pub async fn stop_local_network_discovery(&self) -> Result<NetworkNodeStatus, String> {
-        let cmd_tx = {
-            let guard = self.inner.lock().await;
+        let (cmd_tx, withdrawn_gen) = {
+            let mut guard = self.inner.lock().await;
             if guard.state != NodeLifecycleState::Running {
                 return Ok(build_status_snapshot(&guard));
             }
-            if guard.discovery_state == DiscoveryState::Inactive {
+            let withdrawn_gen = guard.discovery_generation;
+            let local_label = guard
+                .local_peer_id
+                .clone()
+                .unwrap_or_else(|| "local".to_string());
+            let was_active = guard.discovery_state != DiscoveryState::Inactive;
+            guard.discovery_state = DiscoveryState::Inactive;
+            guard.discovery_error = None;
+            if let Ok(mut t) = guard.telemetry.lock() {
+                if was_active || t.local_discovery_active || !t.discovered_peers.is_empty() {
+                    t.set_local_discovery_stopped(
+                        &local_label,
+                        withdrawn_gen,
+                        current_epoch_ms(),
+                        "User stopped local network discovery",
+                    );
+                }
+            }
+            if !was_active {
                 return Ok(build_status_snapshot(&guard));
             }
-            guard.command_tx.clone()
+            (guard.command_tx.clone(), withdrawn_gen)
         };
 
         if let Some(tx) = cmd_tx {
@@ -427,6 +455,7 @@ impl NetworkManager {
             if tx
                 .send(SwarmCommand::SetDiscovery {
                     enabled: false,
+                    generation: withdrawn_gen,
                     reply: reply_tx,
                 })
                 .await
@@ -436,14 +465,7 @@ impl NetworkManager {
             }
         }
 
-        let mut guard = self.inner.lock().await;
-        guard.discovery_state = DiscoveryState::Inactive;
-        guard.discovery_error = None;
-        if let Ok(mut t) = guard.telemetry.lock() {
-            t.discovered_peers.clear();
-            t.discovered_addr_deadlines.clear();
-            t.discovery_error = None;
-        }
+        let guard = self.inner.lock().await;
         Ok(build_status_snapshot(&guard))
     }
 
@@ -477,6 +499,8 @@ impl NetworkManager {
                         local_peer_id: peer.clone(),
                         remote_peer_id: None,
                         connection_id: None,
+                        remote_address: None,
+                        discovery_generation: None,
                         event_type: "SwarmRestart".to_string(),
                         connection_state: "Restarting".to_string(),
                         request_id: None,
@@ -512,10 +536,18 @@ impl NetworkManager {
         let mdns_ttl = guard.mdns_ttl;
         let mdns_query_interval = guard.mdns_query_interval;
         let transfer_consent_timeout = guard.transfer_consent_timeout;
+        let discovery_gen = if enable_mdns {
+            let next = next_discovery_generation(guard.discovery_generation);
+            guard.discovery_generation = next;
+            next
+        } else {
+            guard.discovery_generation
+        };
 
         let behaviour = ShadowBehaviour::new(
             keypair.public(),
             enable_mdns,
+            discovery_gen,
             approval_timeout,
             mdns_ttl,
             mdns_query_interval,
@@ -572,6 +604,16 @@ impl NetworkManager {
         })?;
 
         let telemetry = Arc::new(StdMutex::new(RuntimeTelemetry::default()));
+        if enable_mdns {
+            if let Ok(mut t) = telemetry.lock() {
+                t.set_local_discovery_started(
+                    &local_peer_id,
+                    discovery_gen,
+                    current_epoch_ms(),
+                    "Local network node started with mDNS discovery enabled",
+                );
+            }
+        }
         let task_telemetry = Arc::clone(&telemetry);
         let task_transfers = Arc::clone(&guard.transfers);
         let task_peer_id = local_peer_id.clone();
@@ -1334,6 +1376,35 @@ impl NetworkManager {
     }
 
     pub async fn stop(&self) -> NetworkNodeStatus {
+        let stop_discovery_cmd = {
+            let guard = self.inner.lock().await;
+            if guard.state == NodeLifecycleState::Running
+                && guard.discovery_state == DiscoveryState::Active
+            {
+                guard
+                    .command_tx
+                    .clone()
+                    .map(|tx| (tx, guard.discovery_generation))
+            } else {
+                None
+            }
+        };
+
+        if let Some((tx, disc_gen)) = stop_discovery_cmd {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(SwarmCommand::SetDiscovery {
+                    enabled: false,
+                    generation: disc_gen,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(250), reply_rx).await;
+            }
+        }
+
         let mut guard = self.inner.lock().await;
         if let Some(peer) = &guard.local_peer_id {
             if let Ok(mut t) = guard.telemetry.lock() {
@@ -1342,6 +1413,8 @@ impl NetworkManager {
                     local_peer_id: peer.clone(),
                     remote_peer_id: None,
                     connection_id: None,
+                    remote_address: None,
+                    discovery_generation: Some(guard.discovery_generation),
                     event_type: "SwarmShutdown".to_string(),
                     connection_state: "Stopped".to_string(),
                     request_id: None,
@@ -1385,14 +1458,17 @@ impl NetworkManager {
         guard.discovery_error = None;
         guard.started_at = None;
         if let Ok(mut telemetry) = guard.telemetry.lock() {
+            telemetry.local_discovery_active = false;
             telemetry.listening_addresses.clear();
             telemetry.discovered_peers.clear();
             telemetry.discovered_addr_deadlines.clear();
+            telemetry.remote_discovery_states.clear();
             telemetry.active_connections.clear();
             telemetry.unapproved_connections.clear();
             telemetry.pending_requests.clear();
             telemetry.connection_states.clear();
             telemetry.discovery_error = None;
+            telemetry.bump_status_version();
         }
         build_status_snapshot(&guard)
     }
@@ -1425,6 +1501,8 @@ impl NetworkManager {
         DiscoveredPeersSnapshot {
             local_peer_id: status.local_peer_id,
             discovery_state: status.discovery_state,
+            discovery_generation: status.discovery_generation,
+            status_version: status.status_version,
             discovered_peers: status.discovered_peers,
             discovery_error: status.discovery_error,
         }
@@ -1480,7 +1558,7 @@ async fn run_swarm_loop(
     transfers: Arc<StdMutex<TransferRegistry>>,
     approval_timeout: Duration,
     mdns_ttl: Duration,
-    mdns_query_interval: Duration,
+    _mdns_query_interval: Duration,
     transfer_consent_timeout: Duration,
     ready_tx: oneshot::Sender<Result<String, String>>,
     self_cmd_tx: mpsc::Sender<SwarmCommand>,
@@ -1532,7 +1610,11 @@ async fn run_swarm_loop(
 
                 // Expire stale mDNS discovered entries (fallback if goodbye packet not supported)
                 if let Ok(mut t) = telemetry.lock() {
-                    t.expire_stale_discovered_peers(now);
+                    t.expire_stale_discovered_peers_logged(
+                        now,
+                        Some(&local_peer_id),
+                        current_epoch_ms(),
+                    );
                 }
 
                 // Expire incoming peer connection approval requests
@@ -1566,6 +1648,8 @@ async fn run_swarm_loop(
                                 local_peer_id: local_peer_id.clone(),
                                 remote_peer_id: Some(peer_str),
                                 connection_id: Some(conn_str),
+                                remote_address: None,
+                                discovery_generation: None,
                                 event_type: "ApprovalTimedOut".to_string(),
                                 connection_state: "Failed".to_string(),
                                 request_id: Some(req_id),
@@ -1638,6 +1722,8 @@ async fn run_swarm_loop(
                                 local_peer_id: local_peer_id.clone(),
                                 remote_peer_id: Some(peer_id.to_string()),
                                 connection_id: None,
+                                remote_address: None,
+                                discovery_generation: None,
                                 event_type: "DialInitiated".to_string(),
                                 connection_state: "Connecting".to_string(),
                                 request_id: None,
@@ -1667,6 +1753,8 @@ async fn run_swarm_loop(
                                         local_peer_id: local_peer_id.clone(),
                                         remote_peer_id: Some(peer_id.to_string()),
                                         connection_id: None,
+                                        remote_address: None,
+                                        discovery_generation: None,
                                         event_type: "DialFailure".to_string(),
                                         connection_state: "Failed".to_string(),
                                         request_id: None,
@@ -1732,6 +1820,8 @@ async fn run_swarm_loop(
                                 local_peer_id: local_peer_id.clone(),
                                 remote_peer_id: Some(peer_str),
                                 connection_id: Some(conn_str),
+                                remote_address: None,
+                                discovery_generation: None,
                                 event_type: "ApprovalAccepted".to_string(),
                                 connection_state: "Connected".to_string(),
                                 request_id: Some(request_id),
@@ -1776,6 +1866,8 @@ async fn run_swarm_loop(
                                 local_peer_id: local_peer_id.clone(),
                                 remote_peer_id: Some(peer_str),
                                 connection_id: Some(conn_str),
+                                remote_address: None,
+                                discovery_generation: None,
                                 event_type: "ApprovalRejected".to_string(),
                                 connection_state: "Rejected".to_string(),
                                 request_id: Some(request_id),
@@ -1806,14 +1898,23 @@ async fn run_swarm_loop(
                             }
                         }
                     }
-                    SwarmCommand::SetDiscovery { enabled, reply } => {
+                    SwarmCommand::SetDiscovery {
+                        enabled,
+                        generation,
+                        reply,
+                    } => {
+                        let now_ms = current_epoch_ms();
                         if enabled {
-                            match PeerId::from_str(&local_peer_id)
-                                .map_err(|e| e.to_string())
-                                .and_then(|pid| build_mdns_behaviour(pid, mdns_ttl, mdns_query_interval))
-                            {
-                                Ok(behaviour) => {
-                                    swarm.behaviour_mut().mdns = Toggle::from(Some(behaviour));
+                            match swarm.behaviour_mut().mdns.enable(generation) {
+                                Ok(()) => {
+                                    if let Ok(mut t) = telemetry.lock() {
+                                        t.set_local_discovery_started(
+                                            &local_peer_id,
+                                            generation,
+                                            now_ms,
+                                            "Enabled local mDNS discovery",
+                                        );
+                                    }
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(err) => {
@@ -1821,14 +1922,48 @@ async fn run_swarm_loop(
                                 }
                             }
                         } else {
-                            // Stop mDNS advertisement cleanly without disconnecting approved peers.
-                            swarm.behaviour_mut().mdns = Toggle::from(None);
-                            let connected_peer_ids: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            // Stop mDNS responder sockets immediately and broadcast RFC 6762 TTL=0 goodbye,
+                            // while preserving approved peer connections.
+                            swarm.behaviour_mut().mdns.disable_and_goodbye().await;
+                            let connected_peer_ids: Vec<PeerId> =
+                                swarm.connected_peers().copied().collect();
                             for peer in connected_peer_ids {
-                                swarm
-                                    .behaviour_mut()
-                                    .peer_control
-                                    .send_request(&peer, PeerControlMessage::DiscoveryWithdrawn);
+                                let peer_str = peer.to_string();
+                                swarm.behaviour_mut().peer_control.send_request(
+                                    &peer,
+                                    PeerControlMessage::DiscoveryWithdrawn {
+                                        generation: Some(generation),
+                                    },
+                                );
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.push_lifecycle_log(ConnectionLifecycleLog {
+                                        timestamp_ms: now_ms,
+                                        local_peer_id: local_peer_id.clone(),
+                                        remote_peer_id: Some(peer_str),
+                                        connection_id: None,
+                                        remote_address: None,
+                                        discovery_generation: Some(generation),
+                                        event_type: "DiscoveryWithdrawalSent".to_string(),
+                                        connection_state: "Inactive".to_string(),
+                                        request_id: None,
+                                        approval_deadline_ms: None,
+                                        reason: Some(
+                                            "Sent PeerControl DiscoveryWithdrawn and mDNS goodbye"
+                                                .to_string(),
+                                        ),
+                                        initiator: Some("local".to_string()),
+                                    });
+                                }
+                            }
+                            if let Ok(mut t) = telemetry.lock() {
+                                if t.local_discovery_active || !t.discovered_peers.is_empty() {
+                                    t.set_local_discovery_stopped(
+                                        &local_peer_id,
+                                        generation,
+                                        now_ms,
+                                        "Local mDNS discovery stopped cleanly",
+                                    );
+                                }
                             }
                             let _ = reply.send(Ok(()));
                         }
@@ -1921,6 +2056,8 @@ async fn run_swarm_loop(
                                             local_peer_id: local_peer_id.clone(),
                                             remote_peer_id: Some(peer_str),
                                             connection_id: Some(conn_str),
+                                            remote_address: None,
+                                            discovery_generation: None,
                                             event_type: "NoiseAuthenticatedOutbound".to_string(),
                                             connection_state: "PendingApproval".to_string(),
                                             request_id: None,
@@ -1959,6 +2096,8 @@ async fn run_swarm_loop(
                                             local_peer_id: local_peer_id.clone(),
                                             remote_peer_id: Some(peer_str),
                                             connection_id: Some(conn_str),
+                                            remote_address: None,
+                                            discovery_generation: None,
                                             event_type: "NoiseAuthenticatedInbound".to_string(),
                                             connection_state: "Unapproved".to_string(),
                                             request_id: None,
@@ -2058,6 +2197,8 @@ async fn run_swarm_loop(
                                 local_peer_id: local_peer_id.clone(),
                                 remote_peer_id: Some(peer_str),
                                 connection_id: Some(conn_str),
+                                remote_address: None,
+                                discovery_generation: None,
                                 event_type: "ConnectionClosed".to_string(),
                                 connection_state: if num_established > 0 {
                                     "Connected".to_string()
@@ -2082,6 +2223,8 @@ async fn run_swarm_loop(
                                     local_peer_id: local_peer_id.clone(),
                                     remote_peer_id: Some(pid.to_string()),
                                     connection_id: None,
+                                    remote_address: None,
+                                    discovery_generation: None,
                                     event_type: "DialFailure".to_string(),
                                     connection_state: "Failed".to_string(),
                                     request_id: None,
@@ -2168,6 +2311,8 @@ async fn run_swarm_loop(
                                     local_peer_id: local_peer_id.clone(),
                                     remote_peer_id: Some(peer_str),
                                     connection_id: Some(conn_str),
+                                    remote_address: None,
+                                    discovery_generation: None,
                                     event_type: "ApprovalRequestReceived".to_string(),
                                     connection_state: "PendingApproval".to_string(),
                                     request_id: Some(req_id.clone()),
@@ -2213,6 +2358,8 @@ async fn run_swarm_loop(
                                                 local_peer_id: local_peer_id.clone(),
                                                 remote_peer_id: Some(peer_str),
                                                 connection_id: Some(conn_str),
+                                                remote_address: None,
+                                                discovery_generation: None,
                                                 event_type: "ApprovalResponseReceived".to_string(),
                                                 connection_state: "Connected".to_string(),
                                                 request_id: None,
@@ -2282,9 +2429,20 @@ async fn run_swarm_loop(
                                 .unwrap_or(false);
 
                             match request {
-                                PeerControlMessage::DiscoveryWithdrawn => {
+                                PeerControlMessage::DiscoveryWithdrawn { generation } => {
+                                    swarm
+                                        .behaviour_mut()
+                                        .mdns
+                                        .mark_peer_withdrawn(peer, generation);
                                     if let Ok(mut t) = telemetry.lock() {
-                                        t.remove_discovered_peer(&peer_str);
+                                        t.withdraw_discovered_peer(
+                                            &peer_str,
+                                            Some(&local_peer_id),
+                                            generation,
+                                            "Received PeerControl DiscoveryWithdrawn",
+                                            Instant::now(),
+                                            current_epoch_ms(),
+                                        );
                                     }
                                     let _ = swarm.behaviour_mut().peer_control.send_response(
                                         channel,
@@ -2674,21 +2832,56 @@ async fn run_swarm_loop(
                             });
                         }
                     },
-                    SwarmEvent::Behaviour(ShadowBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                    SwarmEvent::Behaviour(ShadowBehaviourEvent::Mdns(mdns_ev)) => {
+                        let now = Instant::now();
                         let now_ms = current_epoch_ms();
-                        if let Ok(mut t) = telemetry.lock() {
-                            t.record_discovered_peers(
-                                list,
-                                Some(&local_peer_id),
-                                now_ms,
-                                mdns_ttl + Duration::from_secs(3),
-                            );
-                            t.discovery_error = None;
-                        }
-                    }
-                    SwarmEvent::Behaviour(ShadowBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
-                        if let Ok(mut t) = telemetry.lock() {
-                            t.expire_discovered_peers(list);
+                        match mdns_ev {
+                            ShadowMdnsEvent::Discovered {
+                                peers,
+                                remote_generation,
+                            }
+                            | ShadowMdnsEvent::Refreshed {
+                                peers,
+                                remote_generation,
+                            } => {
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.record_discovered_peers_with_generation(
+                                        peers,
+                                        Some(&local_peer_id),
+                                        now,
+                                        now_ms,
+                                        mdns_ttl + Duration::from_secs(3),
+                                        remote_generation,
+                                        true,
+                                    );
+                                    t.discovery_error = None;
+                                }
+                            }
+                            ShadowMdnsEvent::Withdrawn {
+                                peer_id,
+                                remote_generation,
+                                reason,
+                            } => {
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.withdraw_discovered_peer(
+                                        &peer_id.to_string(),
+                                        Some(&local_peer_id),
+                                        remote_generation,
+                                        &reason,
+                                        now,
+                                        now_ms,
+                                    );
+                                }
+                            }
+                            ShadowMdnsEvent::Expired(list) => {
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.expire_discovered_peers_logged(
+                                        list,
+                                        Some(&local_peer_id),
+                                        now_ms,
+                                    );
+                                }
+                            }
                         }
                     }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::Identify(_))
@@ -2757,6 +2950,12 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
     let connected_peers = connected_peer_details.len();
     let telemetry_err = telemetry.as_ref().and_then(|t| t.last_error.clone());
     let telemetry_disc_err = telemetry.as_ref().and_then(|t| t.discovery_error.clone());
+    let status_version = telemetry.as_ref().map_or(0, |t| t.status_version);
+    let discovery_generation = telemetry
+        .as_ref()
+        .map(|t| t.local_discovery_generation)
+        .filter(|g| *g > 0)
+        .unwrap_or(guard.discovery_generation);
 
     let is_running = guard.state == NodeLifecycleState::Running;
     let is_listening = is_running && !listening_addresses.is_empty();
@@ -2773,6 +2972,8 @@ fn build_status_snapshot(guard: &NetworkInner) -> NetworkNodeStatus {
         listening_addresses,
         is_listening,
         discovery_state: guard.discovery_state,
+        discovery_generation,
+        status_version,
         discovery_error: guard.discovery_error.clone().or(telemetry_disc_err),
         discovered_peers,
         connected_peers,
@@ -3462,5 +3663,132 @@ mod tests {
         node_a.stop().await;
         node_b.stop().await;
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_and_start_discovery_and_node_shutdown_clean_all_state() {
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+
+        let mut prev_gen = node_a
+            .start_local_network_discovery(&id_a)
+            .await
+            .unwrap()
+            .discovery_generation;
+        let status_b = node_b.start_local_network_discovery(&id_b).await.unwrap();
+
+        connect_and_approve_pair(&node_a, &node_b, &peer_b_str, &status_b).await;
+
+        let peer_a = PeerId::from_str(&peer_a_str).unwrap();
+        let addr_a: Multiaddr = node_a.status().await.listening_addresses[0]
+            .parse()
+            .unwrap();
+
+        // Repeat Stop -> Duplicate Stop -> Start Discovery 5 times while preserving approved connection
+        for _ in 0..5 {
+            // Simulate B having discovered A at the active generation `prev_gen`
+            {
+                let guard = node_b.inner.lock().await;
+                if let Ok(mut t) = guard.telemetry.lock() {
+                    t.record_discovered_peers_with_generation(
+                        vec![(peer_a, addr_a.clone())],
+                        Some(&peer_b_str),
+                        Instant::now(),
+                        current_epoch_ms(),
+                        Duration::from_secs(15),
+                        Some(prev_gen),
+                        true,
+                    );
+                }
+            }
+
+            let stopped = node_a.stop_local_network_discovery().await.unwrap();
+            assert_eq!(stopped.discovery_state, DiscoveryState::Inactive);
+            assert!(stopped.discovered_peers.is_empty());
+            assert_eq!(stopped.connected_peers, 1);
+
+            // Duplicate Stop is harmless & idempotent
+            let dup_stopped = node_a.stop_local_network_discovery().await.unwrap();
+            assert_eq!(dup_stopped.discovery_state, DiscoveryState::Inactive);
+            assert_eq!(dup_stopped.connected_peers, 1);
+
+            for _ in 0..30 {
+                if !node_b
+                    .discovered_peers_snapshot()
+                    .await
+                    .discovered_peers
+                    .iter()
+                    .any(|p| p.peer_id == peer_a_str)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !node_b
+                    .discovered_peers_snapshot()
+                    .await
+                    .discovered_peers
+                    .iter()
+                    .any(|p| p.peer_id == peer_a_str)
+            );
+            assert_eq!(node_b.status().await.connected_peers, 1);
+
+            // Stale announcement from withdrawn `prev_gen` cannot resurrect A on B
+            {
+                let guard = node_b.inner.lock().await;
+                if let Ok(mut t) = guard.telemetry.lock() {
+                    let inserted = t.record_discovered_peers_with_generation(
+                        vec![(peer_a, addr_a.clone())],
+                        Some(&peer_b_str),
+                        Instant::now(),
+                        current_epoch_ms(),
+                        Duration::from_secs(15),
+                        Some(prev_gen),
+                        true,
+                    );
+                    assert_eq!(inserted, 0);
+                }
+            }
+
+            let restarted = node_a.start_local_network_discovery(&id_a).await.unwrap();
+            assert_eq!(restarted.discovery_state, DiscoveryState::Active);
+            assert!(restarted.discovery_generation > prev_gen);
+            assert_eq!(restarted.connected_peers, 1);
+            prev_gen = restarted.discovery_generation;
+        }
+
+        // Stopping Node A sends goodbye/withdrawal, closes connections, and cleans all local peer state
+        let final_a = node_a.stop().await;
+        assert_eq!(final_a.state, NodeLifecycleState::Stopped);
+        assert_eq!(final_a.discovery_state, DiscoveryState::Inactive);
+        assert!(final_a.discovered_peers.is_empty());
+        assert!(final_a.connected_peer_details.is_empty());
+        assert!(final_a.peer_connection_states.is_empty());
+        assert!(final_a.pending_connection_requests.is_empty());
+        assert!(final_a.listening_addresses.is_empty());
+
+        for _ in 0..30 {
+            let sb = node_b.status().await;
+            if sb.connected_peers == 0
+                && !sb.discovered_peers.iter().any(|p| p.peer_id == peer_a_str)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sb_final = node_b.status().await;
+        assert_eq!(sb_final.connected_peers, 0);
+        assert!(
+            !sb_final
+                .discovered_peers
+                .iter()
+                .any(|p| p.peer_id == peer_a_str)
+        );
+
+        node_b.stop().await;
     }
 }

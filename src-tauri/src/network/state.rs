@@ -85,6 +85,8 @@ pub struct PendingConnectionRequest {
 pub struct DiscoveredPeersSnapshot {
     pub local_peer_id: Option<String>,
     pub discovery_state: DiscoveryState,
+    pub discovery_generation: u64,
+    pub status_version: u64,
     pub discovered_peers: Vec<DiscoveredPeerInfo>,
     pub discovery_error: Option<String>,
 }
@@ -114,6 +116,8 @@ pub struct NetworkNodeStatus {
     pub listening_addresses: Vec<String>,
     pub is_listening: bool,
     pub discovery_state: DiscoveryState,
+    pub discovery_generation: u64,
+    pub status_version: u64,
     pub discovery_error: Option<String>,
     pub discovered_peers: Vec<DiscoveredPeerInfo>,
     pub connected_peers: usize,

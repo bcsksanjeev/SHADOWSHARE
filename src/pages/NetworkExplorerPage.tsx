@@ -247,8 +247,8 @@ export function NetworkExplorerPage({
           <p className="card-description" style={{ marginTop: 0 }}>
             <strong>Scope &amp; Security:</strong> mDNS discovery works only on
             local multicast-capable networks. Connections authenticate remote
-            Ed25519 Peer IDs over Noise + Yamux. File transfers are not active
-            in Stage 2.4.
+            Ed25519 Peer IDs over Noise + Yamux before allowing encrypted peer
+            transfers.
           </p>
         </div>
 
