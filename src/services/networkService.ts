@@ -82,14 +82,12 @@ export async function rejectConnectionRequest(
   return invoke<NetworkNodeStatus>("reject_connection_request", { requestId });
 }
 
-export async function configureInternetInfrastructure(
+export async function configureBootstrapPeers(
   bootstrapAddrs: string[],
-  relayAddrs: string[],
 ): Promise<NetworkNodeStatus> {
   ensureTauriRuntime();
-  return invoke<NetworkNodeStatus>("configure_internet_infrastructure", {
+  return invoke<NetworkNodeStatus>("configure_bootstrap_peers", {
     bootstrapAddrs,
-    relayAddrs,
   });
 }
 

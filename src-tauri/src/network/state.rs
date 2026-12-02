@@ -37,8 +37,6 @@ pub enum PeerDiscoverySource {
     LanMdns,
     InternetDht,
     Manual,
-    #[allow(dead_code)]
-    RelayDirectory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,19 +47,17 @@ pub enum InternetReachability {
     RestrictiveNat,
 }
 
+/// Explicit Direct-Only connection pipeline states (never displays a relayed connection as active).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum ConnectionRouteType {
-    Direct,
-    Relayed,
-    UpgradedDirect,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum NatTraversalState {
-    None,
-    AttemptingHolePunch,
-    DirectEstablished,
-    HolePunchFailedFallbackRelay,
+pub enum DirectConnectionStage {
+    DiscoveringPeer,
+    CheckingReachability,
+    AttemptingDirectConnection,
+    CoordinatingNatTraversal,
+    EstablishingDirectConnection,
+    WaitingForPeerApproval,
+    ConnectedDirectly,
+    DirectConnectionFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -69,7 +65,6 @@ pub enum InfrastructureStatus {
     Configured,
     Connecting,
     Connected,
-    Reserved,
     Failed,
 }
 
@@ -79,7 +74,7 @@ pub struct InfrastructurePeerStatus {
     pub address: String,
     pub peer_id: String,
     pub status: InfrastructureStatus,
-    pub reserved_circuit_addr: Option<String>,
+    pub signaling_ready: bool,
     pub last_error: Option<String>,
 }
 
@@ -87,6 +82,7 @@ pub struct InfrastructurePeerStatus {
 #[serde(rename_all = "camelCase")]
 pub struct InternetConnectivitySnapshot {
     pub enabled: bool,
+    pub stage: DirectConnectionStage,
     pub reachability: InternetReachability,
     pub reachability_confidence: usize,
     pub autonat_diagnostics: Option<String>,
@@ -95,9 +91,7 @@ pub struct InternetConnectivitySnapshot {
     pub dht_status: String,
     pub nat_traversal_summary: String,
     pub configured_bootstrap_addrs: Vec<String>,
-    pub configured_relay_addrs: Vec<String>,
     pub bootstrap_peers: Vec<InfrastructurePeerStatus>,
-    pub relay_peers: Vec<InfrastructurePeerStatus>,
     pub last_lookup_error: Option<String>,
 }
 
@@ -105,6 +99,7 @@ impl Default for InternetConnectivitySnapshot {
     fn default() -> Self {
         Self {
             enabled: false,
+            stage: DirectConnectionStage::DiscoveringPeer,
             reachability: InternetReachability::Unknown,
             reachability_confidence: 0,
             autonat_diagnostics: None,
@@ -113,15 +108,15 @@ impl Default for InternetConnectivitySnapshot {
             dht_status: "Inactive".to_string(),
             nat_traversal_summary: "Idle".to_string(),
             configured_bootstrap_addrs: Vec::new(),
-            configured_relay_addrs: Vec::new(),
             bootstrap_peers: Vec::new(),
-            relay_peers: Vec::new(),
             last_lookup_error: None,
         }
     }
 }
 
-/// Real peer record discovered via LAN mDNS or Internet discovery (DHT / manual / relay).
+/// Real peer record discovered via LAN mDNS or Internet discovery (DHT / manual lookup).
+/// Exposes ONLY direct peer endpoints in `addresses`; signaling hints for DCUtR live strictly
+/// inside internal Swarm state and are never exposed as application routes.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredPeerInfo {
@@ -131,12 +126,11 @@ pub struct DiscoveredPeerInfo {
     pub last_discovered_at_ms: u64,
     pub is_connected: bool,
     pub discovery_source: PeerDiscoverySource,
-    pub has_direct_address: bool,
-    pub has_relayed_address: bool,
+    pub nat_signaling_available: bool,
     pub expires_at_ms: Option<u64>,
 }
 
-/// Approved and Noise-authenticated libp2p connection record for a remote peer.
+/// Approved and Noise-authenticated DIRECT TCP connection record for a remote peer.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedPeerInfo {
@@ -146,8 +140,8 @@ pub struct ConnectedPeerInfo {
     pub connected_at_ms: u64,
     pub duration_seconds: u64,
     pub state: PeerConnectionState,
-    pub route_type: ConnectionRouteType,
-    pub nat_traversal_state: NatTraversalState,
+    pub stage: DirectConnectionStage,
+    pub established_via_nat_punch: bool,
     pub nat_diagnostics: Option<String>,
 }
 
@@ -158,6 +152,7 @@ pub struct PeerConnectionAttemptInfo {
     pub peer_id: String,
     pub address: Option<String>,
     pub state: PeerConnectionState,
+    pub stage: DirectConnectionStage,
     pub last_error: Option<String>,
     pub updated_at_ms: u64,
 }

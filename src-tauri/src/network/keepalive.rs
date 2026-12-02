@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{HashSet, VecDeque},
     convert::Infallible,
@@ -5,6 +7,8 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(test)]
+use libp2p::multiaddr::Protocol;
 use libp2p::{
     Multiaddr, PeerId,
     core::{Endpoint, transport::PortUse, upgrade::DeniedUpgrade},
@@ -24,6 +28,8 @@ pub struct ApprovedKeepAliveBehaviour {
     approved_peers: Arc<Mutex<HashSet<PeerId>>>,
     infrastructure_peers: Arc<Mutex<HashSet<PeerId>>>,
     pending_events: VecDeque<ToSwarm<Infallible, bool>>,
+    #[cfg(test)]
+    simulate_symmetric_nat: Arc<AtomicBool>,
 }
 
 impl Default for ApprovedKeepAliveBehaviour {
@@ -38,7 +44,54 @@ impl ApprovedKeepAliveBehaviour {
             approved_peers: Arc::new(Mutex::new(HashSet::new())),
             infrastructure_peers: Arc::new(Mutex::new(HashSet::new())),
             pending_events: VecDeque::new(),
+            #[cfg(test)]
+            simulate_symmetric_nat: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_simulate_symmetric_nat(&mut self, enabled: bool) {
+        self.simulate_symmetric_nat
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn is_relayed_addr(addr: &Multiaddr) -> bool {
+        addr.iter()
+            .any(|proto| matches!(proto, Protocol::P2pCircuit))
+    }
+
+    #[cfg(test)]
+    fn should_block_pending_inbound(
+        &self,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> bool {
+        self.simulate_symmetric_nat.load(Ordering::Relaxed)
+            && !Self::is_relayed_addr(local_addr)
+            && !Self::is_relayed_addr(remote_addr)
+    }
+
+    #[cfg(test)]
+    fn should_block_pending_outbound(
+        &self,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+    ) -> bool {
+        if !self.simulate_symmetric_nat.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(peer_id) = maybe_peer {
+            let is_infra = self
+                .infrastructure_peers
+                .lock()
+                .map(|set| set.contains(&peer_id))
+                .unwrap_or(false);
+            if is_infra {
+                return false;
+            }
+        }
+        !addresses.iter().any(Self::is_relayed_addr)
     }
 
     pub fn set_approved(&mut self, peer_id: PeerId, approved: bool) {
@@ -89,6 +142,41 @@ impl ApprovedKeepAliveBehaviour {
 impl NetworkBehaviour for ApprovedKeepAliveBehaviour {
     type ConnectionHandler = KeepAliveHandler;
     type ToSwarm = Infallible;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        _connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        let _ = (local_addr, remote_addr);
+        #[cfg(test)]
+        if self.should_block_pending_inbound(local_addr, remote_addr) {
+            return Err(ConnectionDenied::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "Simulated symmetric NAT blocks inbound direct TCP connection",
+            )));
+        }
+        Ok(())
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        _connection_id: ConnectionId,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        _effective_role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        let _ = (maybe_peer, addresses);
+        #[cfg(test)]
+        if self.should_block_pending_outbound(maybe_peer, addresses) {
+            return Err(ConnectionDenied::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "Simulated symmetric NAT blocks outbound direct TCP connection",
+            )));
+        }
+        Ok(vec![])
+    }
 
     fn handle_established_inbound_connection(
         &mut self,

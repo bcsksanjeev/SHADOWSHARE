@@ -12,8 +12,7 @@ export type PeerConnectionState =
 export type PeerDiscoverySource =
   | "LanMdns"
   | "InternetDht"
-  | "Manual"
-  | "RelayDirectory";
+  | "Manual";
 
 export type InternetReachability =
   | "Unknown"
@@ -21,31 +20,33 @@ export type InternetReachability =
   | "BehindNat"
   | "RestrictiveNat";
 
-export type ConnectionRouteType = "Direct" | "Relayed" | "UpgradedDirect";
-
-export type NatTraversalState =
-  | "None"
-  | "AttemptingHolePunch"
-  | "DirectEstablished"
-  | "HolePunchFailedFallbackRelay";
+export type DirectConnectionStage =
+  | "DiscoveringPeer"
+  | "CheckingReachability"
+  | "AttemptingDirectConnection"
+  | "CoordinatingNatTraversal"
+  | "EstablishingDirectConnection"
+  | "WaitingForPeerApproval"
+  | "ConnectedDirectly"
+  | "DirectConnectionFailed";
 
 export type InfrastructureStatus =
   | "Configured"
   | "Connecting"
   | "Connected"
-  | "Reserved"
   | "Failed";
 
 export interface InfrastructurePeerStatus {
   address: string;
   peerId: string;
   status: InfrastructureStatus;
-  reservedCircuitAddr: string | null;
+  signalingReady: boolean;
   lastError: string | null;
 }
 
 export interface InternetConnectivitySnapshot {
   enabled: boolean;
+  stage: DirectConnectionStage;
   reachability: InternetReachability;
   reachabilityConfidence: number;
   autonatDiagnostics: string | null;
@@ -54,9 +55,7 @@ export interface InternetConnectivitySnapshot {
   dhtStatus: string;
   natTraversalSummary: string;
   configuredBootstrapAddrs: string[];
-  configuredRelayAddrs: string[];
   bootstrapPeers: InfrastructurePeerStatus[];
-  relayPeers: InfrastructurePeerStatus[];
   lastLookupError: string | null;
 }
 
@@ -67,8 +66,7 @@ export interface DiscoveredPeerInfo {
   lastDiscoveredAtMs: number;
   isConnected: boolean;
   discoverySource?: PeerDiscoverySource;
-  hasDirectAddress?: boolean;
-  hasRelayedAddress?: boolean;
+  natSignalingAvailable?: boolean;
   expiresAtMs?: number | null;
 }
 
@@ -79,8 +77,8 @@ export interface ConnectedPeerInfo {
   connectedAtMs: number;
   durationSeconds: number;
   state: PeerConnectionState;
-  routeType?: ConnectionRouteType;
-  natTraversalState?: NatTraversalState;
+  stage?: DirectConnectionStage;
+  establishedViaNatPunch?: boolean;
   natDiagnostics?: string | null;
 }
 
@@ -88,6 +86,7 @@ export interface PeerConnectionAttemptInfo {
   peerId: string;
   address: string | null;
   state: PeerConnectionState;
+  stage?: DirectConnectionStage;
   lastError: string | null;
   updatedAtMs: number;
 }

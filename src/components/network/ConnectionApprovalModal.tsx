@@ -102,16 +102,8 @@ export function ConnectionApprovalModal({
           <div className="info-row">
             <span className="info-key">Connection Route</span>
             <StatusBadge
-              label={
-                request.remoteAddress.includes("/p2p-circuit")
-                  ? "Relayed (Circuit Relay v2)"
-                  : "Direct P2P"
-              }
-              tone={
-                request.remoteAddress.includes("/p2p-circuit")
-                  ? "gold"
-                  : "purple"
-              }
+              label="Direct P2P TCP"
+              tone="purple"
             />
           </div>
 

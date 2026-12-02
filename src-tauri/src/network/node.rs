@@ -56,9 +56,9 @@ use super::internet::{
 use super::logging::ConnectionLifecycleLog;
 use super::mdns_discovery::ShadowMdnsEvent;
 use super::state::{
-    ConnectedPeersSnapshot, DiscoveredPeersSnapshot, DiscoveryState, InfrastructureStatus,
-    ListenMode, NetworkNodeStatus, NodeLifecycleState, PeerConnectionState, PeerDiscoverySource,
-    PendingRequestsSnapshot,
+    ConnectedPeersSnapshot, DirectConnectionStage, DiscoveredPeersSnapshot, DiscoveryState,
+    InfrastructureStatus, ListenMode, NetworkNodeStatus, NodeLifecycleState, PeerConnectionState,
+    PeerDiscoverySource, PendingRequestsSnapshot,
 };
 
 pub const DEFAULT_LOOPBACK_LISTEN_ADDR: &str = "/ip4/127.0.0.1/tcp/0";
@@ -69,6 +69,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_DIAL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_DCUTR_PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(12);
 const PRESENCE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(120);
 
@@ -99,7 +100,7 @@ enum SwarmCommand {
     DialPeer {
         peer_id: PeerId,
         direct_addresses: Vec<Multiaddr>,
-        relayed_addresses: Vec<Multiaddr>,
+        signaling_addresses: Vec<Multiaddr>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     AcceptRequest {
@@ -123,9 +124,8 @@ enum SwarmCommand {
         enabled: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    UpdateInternetConfig {
+    UpdateBootstrapConfig {
         bootstrap_peers: Vec<(PeerId, Multiaddr)>,
-        relay_peers: Vec<(PeerId, Multiaddr)>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     LookupPeer {
@@ -140,14 +140,32 @@ enum SwarmCommand {
         message: PeerControlMessage,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    #[cfg(test)]
+    InjectPunchCandidateForTest { reply: oneshot::Sender<()> },
+}
+
+#[derive(Debug)]
+enum DialPhase {
+    DirectFirst {
+        signaling_addrs: Vec<Multiaddr>,
+        direct_deadline: Option<Instant>,
+    },
+    SignalingForDcutr {
+        dcutr_deadline: Instant,
+    },
 }
 
 struct PendingDialAttempt {
     current_dial_id: ConnectionId,
-    fallback_relayed: Vec<Multiaddr>,
-    using_relay: bool,
-    direct_deadline: Option<Instant>,
+    phase: DialPhase,
     reply: oneshot::Sender<Result<(), String>>,
+}
+
+struct PendingPostDcutrApproval {
+    direct_conn_id: ConnectionId,
+    direct_addr: String,
+    started_at: Instant,
+    reply: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 struct PendingInboundChannel {
@@ -298,21 +316,27 @@ struct NetworkInner {
     mdns_ttl: Duration,
     mdns_query_interval: Duration,
     transfer_consent_timeout: Duration,
-    // Stage 2.6 Internet P2P config
+    // Stage 2.6 Internet P2P config (direct P2P + optional signaling-only DCUtR helpers)
     internet_enabled: bool,
     configured_bootstrap_peers: Vec<(PeerId, Multiaddr)>,
-    configured_relay_peers: Vec<(PeerId, Multiaddr)>,
     autonat_only_global_ips: bool,
     autonat_boot_delay: Duration,
+    dcutr_punch_timeout: Duration,
+    #[cfg(test)]
+    simulate_symmetric_nat: bool,
 }
 
 impl Default for NetworkInner {
     fn default() -> Self {
-        let configured_bootstrap_peers = parse_env_infra_peers("SHADOWSHARE_BOOTSTRAP_PEERS");
-        let configured_relay_peers = parse_env_infra_peers("SHADOWSHARE_RELAY_PEERS");
+        let mut configured_bootstrap_peers = parse_env_infra_peers("SHADOWSHARE_BOOTSTRAP_PEERS");
+        for entry in parse_env_infra_peers("SHADOWSHARE_RELAY_PEERS") {
+            if !configured_bootstrap_peers.contains(&entry) {
+                configured_bootstrap_peers.push(entry);
+            }
+        }
         let telemetry = Arc::new(StdMutex::new(RuntimeTelemetry::default()));
         if let Ok(mut t) = telemetry.lock() {
-            t.sync_configured_infrastructure(&configured_bootstrap_peers, &configured_relay_peers);
+            t.sync_configured_bootstrap(&configured_bootstrap_peers);
         }
         Self {
             state: NodeLifecycleState::Stopped,
@@ -335,9 +359,11 @@ impl Default for NetworkInner {
             transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
             internet_enabled: false,
             configured_bootstrap_peers,
-            configured_relay_peers,
             autonat_only_global_ips: true,
             autonat_boot_delay: Duration::from_secs(3),
+            dcutr_punch_timeout: DEFAULT_DCUTR_PUNCH_TIMEOUT,
+            #[cfg(test)]
+            simulate_symmetric_nat: false,
         }
     }
 }
@@ -417,9 +443,8 @@ impl NetworkManager {
         inner.autonat_only_global_ips = autonat_only_global_ips;
         inner.autonat_boot_delay = autonat_boot_delay;
         inner.configured_bootstrap_peers.clear();
-        inner.configured_relay_peers.clear();
         if let Ok(mut t) = inner.telemetry.lock() {
-            t.sync_configured_infrastructure(&[], &[]);
+            t.sync_configured_bootstrap(&[]);
         }
         if let Ok(mut tr) = inner.transfers.lock() {
             tr.download_dir = download_dir;
@@ -431,6 +456,18 @@ impl NetworkManager {
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
+    }
+
+    #[cfg(test)]
+    pub async fn set_dcutr_punch_timeout_for_test(&self, timeout: Duration) {
+        let mut guard = self.inner.lock().await;
+        guard.dcutr_punch_timeout = timeout;
+    }
+
+    #[cfg(test)]
+    pub async fn set_simulate_symmetric_nat_for_test(&self, enabled: bool) {
+        let mut guard = self.inner.lock().await;
+        guard.simulate_symmetric_nat = enabled;
     }
 
     /// Configures real OS download directory and SQLite transfer history database path.
@@ -644,9 +681,9 @@ impl NetworkManager {
         let transfer_consent_timeout = guard.transfer_consent_timeout;
         let internet_enabled_initial = guard.internet_enabled;
         let initial_bootstrap_peers = guard.configured_bootstrap_peers.clone();
-        let initial_relay_peers = guard.configured_relay_peers.clone();
         let autonat_only_global_ips = guard.autonat_only_global_ips;
         let autonat_boot_delay = guard.autonat_boot_delay;
+        let dcutr_punch_timeout = guard.dcutr_punch_timeout;
         let discovery_gen = if enable_mdns {
             let next = next_discovery_generation(guard.discovery_generation);
             guard.discovery_generation = next;
@@ -723,6 +760,14 @@ impl NetworkManager {
             .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(idle_timeout))
             .build();
 
+        #[cfg(test)]
+        if guard.simulate_symmetric_nat {
+            swarm
+                .behaviour_mut()
+                .keepalive
+                .set_simulate_symmetric_nat(true);
+        }
+
         swarm.listen_on(parsed_addr).map_err(|err| {
             let net_err = NetworkError::BindFailed(err.to_string());
             guard.state = NodeLifecycleState::Error;
@@ -736,7 +781,7 @@ impl NetworkManager {
 
         let telemetry = Arc::new(StdMutex::new(RuntimeTelemetry::default()));
         if let Ok(mut t) = telemetry.lock() {
-            t.sync_configured_infrastructure(&initial_bootstrap_peers, &initial_relay_peers);
+            t.sync_configured_bootstrap(&initial_bootstrap_peers);
             if enable_mdns {
                 t.set_local_discovery_started(
                     &local_peer_id,
@@ -775,8 +820,8 @@ impl NetworkManager {
                 transfer_consent_timeout,
                 internet_enabled_initial,
                 initial_bootstrap_peers,
-                initial_relay_peers,
                 autonat_only_global_ips,
+                dcutr_punch_timeout,
                 ready_tx,
                 loop_cmd_tx,
                 &mut shutdown_rx,
@@ -846,12 +891,12 @@ impl NetworkManager {
         }
     }
 
-    /// Configures user/community bootstrap and Circuit Relay v2 multiaddresses
-    /// (both must end with `/p2p/<PeerId>`). Updates a running Swarm live without restarting.
-    pub async fn configure_internet_infrastructure(
+    /// Configures optional community/self-hosted bootstrap multiaddresses
+    /// (must end with `/p2p/<PeerId>`) for DHT discovery, AutoNAT reachability, and
+    /// ephemeral DCUtR NAT-traversal signaling. Updates a running Swarm live without restarting.
+    pub async fn configure_bootstrap_peers(
         &self,
         bootstrap_addrs: Vec<String>,
-        relay_addrs: Vec<String>,
     ) -> Result<NetworkNodeStatus, String> {
         let mut parsed_boot = Vec::new();
         for raw in bootstrap_addrs {
@@ -865,24 +910,11 @@ impl NetworkManager {
             }
         }
 
-        let mut parsed_relay = Vec::new();
-        for raw in relay_addrs {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let entry = parse_infrastructure_multiaddr(trimmed)?;
-            if !parsed_relay.contains(&entry) {
-                parsed_relay.push(entry);
-            }
-        }
-
         let cmd_tx = {
             let mut guard = self.inner.lock().await;
             guard.configured_bootstrap_peers = parsed_boot.clone();
-            guard.configured_relay_peers = parsed_relay.clone();
             if let Ok(mut t) = guard.telemetry.lock() {
-                t.sync_configured_infrastructure(&parsed_boot, &parsed_relay);
+                t.sync_configured_bootstrap(&parsed_boot);
             }
             if guard.state == NodeLifecycleState::Running {
                 guard.command_tx.clone()
@@ -894,9 +926,8 @@ impl NetworkManager {
         if let Some(tx) = cmd_tx {
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx
-                .send(SwarmCommand::UpdateInternetConfig {
+                .send(SwarmCommand::UpdateBootstrapConfig {
                     bootstrap_peers: parsed_boot,
-                    relay_peers: parsed_relay,
                     reply: reply_tx,
                 })
                 .await
@@ -993,10 +1024,10 @@ impl NetworkManager {
         Ok(self.status().await)
     }
 
-    /// Resolves a shareable Peer ID (via Kademlia DHT signed presence) OR an explicit `/p2p/<PeerId>` multiaddr.
+    /// Resolves a shareable Peer ID (via Kademlia DHT signed presence) OR an explicit direct `/p2p/<PeerId>` multiaddr.
     pub async fn lookup_internet_peer(&self, target: &str) -> Result<NetworkNodeStatus, String> {
         let parsed = parse_peer_lookup_target(target)?;
-        let (local_peer_id, command_tx, telemetry, configured_relays) = {
+        let (local_peer_id, command_tx, telemetry) = {
             let guard = self.inner.lock().await;
             if guard.state != NodeLifecycleState::Running {
                 return Err(NetworkError::NodeNotRunning.to_string());
@@ -1008,7 +1039,6 @@ impl NetworkManager {
                     .clone()
                     .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?,
                 Arc::clone(&guard.telemetry),
-                guard.configured_relay_peers.clone(),
             )
         };
 
@@ -1024,11 +1054,15 @@ impl NetworkManager {
             PeerLookupTarget::Multiaddr { peer_id, addr } => {
                 if let Ok(mut t) = telemetry.lock() {
                     if t.is_infrastructure_peer(&peer_id.to_string()) {
-                        return Err("That address belongs to a configured infrastructure bootstrap/relay node.".to_string());
+                        return Err(
+                            "That address belongs to a configured bootstrap helper peer."
+                                .to_string(),
+                        );
                     }
                     let _ = t.record_internet_discovered_peer(
                         peer_id,
                         vec![addr],
+                        Vec::new(),
                         PeerDiscoverySource::Manual,
                         local_peer_id.as_deref(),
                         Instant::now(),
@@ -1054,13 +1088,9 @@ impl NetworkManager {
                     Ok(Ok(Ok(()))) => Ok(self.status().await),
                     Ok(Ok(Err(err_msg))) => {
                         if let Ok(mut t) = telemetry.lock() {
-                            // If a shared relay exists, mention manual/relay hint clearly
-                            let suffix = if configured_relays.is_empty() {
-                                String::new()
-                            } else {
-                                " Tip: paste the peer's full Shareable Peer Address if DHT record propagation hasn't completed.".to_string()
-                            };
-                            let full_err = format!("{err_msg}{suffix}");
+                            let full_err = format!(
+                                "{err_msg} If your peer has a public reachable IP, you can also paste their direct Shareable Peer Address."
+                            );
                             t.last_lookup_error = Some(full_err.clone());
                             t.bump_status_version();
                             return Err(full_err);
@@ -1101,7 +1131,7 @@ impl NetworkManager {
         let target_peer = PeerId::from_str(peer_id_str)
             .map_err(|e| NetworkError::InvalidPeerId(e.to_string()).to_string())?;
 
-        let (command_tx, telemetry, direct_addresses, relayed_addresses, wait_timeout) = {
+        let (command_tx, telemetry, direct_addresses, signaling_addresses, wait_timeout) = {
             let guard = self.inner.lock().await;
             if guard.state != NodeLifecycleState::Running {
                 return Err(NetworkError::NodeNotRunning.to_string());
@@ -1114,14 +1144,17 @@ impl NetworkManager {
                 .clone()
                 .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
 
-            let (direct_addrs, relayed_addrs) = {
+            let (direct_addrs, signaling_addrs) = {
                 let mut t = guard
                     .telemetry
                     .lock()
                     .map_err(|_| "Telemetry lock poisoned.".to_string())?;
 
                 if t.is_infrastructure_peer(peer_id_str) {
-                    return Err("Cannot open peer file-sharing session directly to a relay/bootstrap infrastructure peer.".to_string());
+                    return Err(
+                        "Cannot open peer file-sharing session directly to a bootstrap helper peer."
+                            .to_string(),
+                    );
                 }
                 if t.active_connections.contains_key(peer_id_str) {
                     return Err(NetworkError::DuplicateConnection(
@@ -1141,64 +1174,71 @@ impl NetworkManager {
                     .to_string());
                 }
 
-                let parsed_addrs: Vec<Multiaddr> = t
-                    .discovered_peers
-                    .get(peer_id_str)
-                    .map(|d| {
-                        d.addresses
-                            .iter()
-                            .filter_map(|raw| raw.parse::<Multiaddr>().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
                 let mut direct = Vec::new();
-                let mut relayed = Vec::new();
-                for addr in parsed_addrs {
-                    if is_relayed_multiaddr(&addr) {
-                        let clean = ensure_peer_p2p_suffix(&addr, target_peer);
-                        if !relayed.contains(&clean) {
-                            relayed.push(clean);
-                        }
-                    } else if !direct.contains(&addr) {
-                        direct.push(addr);
-                    }
-                }
-
-                // If Internet connectivity is active with relays configured, synthesize shared
-                // `/p2p-circuit` fallback candidates when no explicit circuit address was advertised yet.
-                if relayed.is_empty() && guard.internet_enabled {
-                    for (_, relay_addr) in &guard.configured_relay_peers {
-                        let synthesized = relay_addr
-                            .clone()
-                            .with(Protocol::P2pCircuit)
-                            .with(Protocol::P2p(target_peer));
-                        if !relayed.contains(&synthesized) {
-                            relayed.push(synthesized);
+                if let Some(d) = t.discovered_peers.get(peer_id_str) {
+                    for raw in &d.addresses {
+                        if let Ok(addr) = raw.parse::<Multiaddr>() {
+                            if !is_relayed_multiaddr(&addr) && !direct.contains(&addr) {
+                                direct.push(addr);
+                            }
                         }
                     }
                 }
 
-                if direct.is_empty() && relayed.is_empty() {
+                let mut signaling = Vec::new();
+                if let Some(hints) = t.peer_signaling_hints.get(peer_id_str) {
+                    for raw in hints {
+                        if let Ok(addr) = raw.parse::<Multiaddr>() {
+                            if is_relayed_multiaddr(&addr) {
+                                let clean = ensure_peer_p2p_suffix(&addr, target_peer);
+                                if !signaling.contains(&clean) {
+                                    signaling.push(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if signaling.is_empty() && guard.internet_enabled {
+                    for boot in t.bootstrap_peers.values() {
+                        if boot.signaling_ready {
+                            if let Ok(boot_ma) = boot.address.parse::<Multiaddr>() {
+                                let synthesized = boot_ma
+                                    .with(Protocol::P2pCircuit)
+                                    .with(Protocol::P2p(target_peer));
+                                if !signaling.contains(&synthesized) {
+                                    signaling.push(synthesized);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if direct.is_empty() && signaling.is_empty() {
                     return Err(
                         NetworkError::PeerNotDiscovered(peer_id_str.to_string()).to_string()
                     );
                 }
 
-                let first_addr_label = direct
-                    .first()
-                    .or_else(|| relayed.first())
-                    .map(|a| a.to_string());
-                t.mark_connecting(peer_id_str, first_addr_label, current_epoch_ms());
-                (direct, relayed)
+                if !direct.is_empty() {
+                    let first_addr_label = Some(direct[0].to_string());
+                    t.mark_connecting(peer_id_str, first_addr_label, current_epoch_ms());
+                } else {
+                    t.mark_coordinating_nat_traversal(peer_id_str, current_epoch_ms());
+                }
+                (direct, signaling)
             };
 
             (
                 command_tx,
                 Arc::clone(&guard.telemetry),
                 direct_addrs,
-                relayed_addrs,
-                DIAL_TIMEOUT + DIAL_TIMEOUT + guard.approval_timeout + Duration::from_secs(5),
+                signaling_addrs,
+                DIAL_TIMEOUT
+                    + DIRECT_DIAL_FALLBACK_TIMEOUT
+                    + guard.dcutr_punch_timeout
+                    + guard.approval_timeout
+                    + Duration::from_secs(6),
             )
         };
 
@@ -1207,7 +1247,7 @@ impl NetworkManager {
             .send(SwarmCommand::DialPeer {
                 peer_id: target_peer,
                 direct_addresses,
-                relayed_addresses,
+                signaling_addresses,
                 reply: reply_tx,
             })
             .await
@@ -1887,15 +1927,17 @@ impl NetworkManager {
         guard.internet_enabled = false;
         guard.started_at = None;
         let boot_cfg = guard.configured_bootstrap_peers.clone();
-        let relay_cfg = guard.configured_relay_peers.clone();
         if let Ok(mut telemetry) = guard.telemetry.lock() {
             telemetry.local_discovery_active = false;
             telemetry.internet_enabled = false;
+            telemetry.internet_stage = DirectConnectionStage::DiscoveringPeer;
             telemetry.reachability = super::state::InternetReachability::Unknown;
             telemetry.reachability_confidence = 0;
             telemetry.autonat_diagnostics = None;
             telemetry.public_addresses.clear();
             telemetry.shareable_peer_addresses.clear();
+            telemetry.peer_signaling_hints.clear();
+            telemetry.peer_signaling_deadlines.clear();
             telemetry.dht_status = "Inactive".to_string();
             telemetry.nat_traversal_summary = "Idle".to_string();
             telemetry.last_lookup_error = None;
@@ -1910,7 +1952,7 @@ impl NetworkManager {
             telemetry.pending_requests.clear();
             telemetry.connection_states.clear();
             telemetry.discovery_error = None;
-            telemetry.sync_configured_infrastructure(&boot_cfg, &relay_cfg);
+            telemetry.sync_configured_bootstrap(&boot_cfg);
             telemetry.bump_status_version();
         }
         build_status_snapshot(&guard)
@@ -1984,6 +2026,31 @@ impl NetworkManager {
     }
 
     #[cfg(test)]
+    pub(crate) async fn inject_dcutr_listen_port_for_test(&self) {
+        let guard = self.inner.lock().await;
+        if let Some(tx) = &guard.command_tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(SwarmCommand::InjectPunchCandidateForTest { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_signaling_links_count_for_test(&self) -> usize {
+        let guard = self.inner.lock().await;
+        guard
+            .telemetry
+            .lock()
+            .map(|t| t.open_signaling_connections)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn has_active_task(&self) -> bool {
         let guard = self.inner.lock().await;
         guard
@@ -1993,37 +2060,233 @@ impl NetworkManager {
     }
 }
 
+fn peer_has_open_signaling(
+    peer_id: &PeerId,
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+) -> bool {
+    raw_peer_connections.get(peer_id).is_some_and(|conns| {
+        conns
+            .iter()
+            .any(|(cid, _)| relayed_connections.contains(cid))
+    })
+}
+
+fn find_open_direct_connection(
+    peer_id: &PeerId,
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+) -> Option<(ConnectionId, String)> {
+    raw_peer_connections.get(peer_id).and_then(|conns| {
+        conns
+            .iter()
+            .find(|(cid, _)| !relayed_connections.contains(cid))
+            .cloned()
+    })
+}
+
+fn close_signaling_links_for_peer(
+    swarm: &mut Swarm<ShadowBehaviour>,
+    peer_id: PeerId,
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+    active_signaling_links: &mut HashMap<PeerId, HashSet<ConnectionId>>,
+    locally_closed_connections: &mut HashSet<ConnectionId>,
+) -> usize {
+    let mut to_close: Vec<ConnectionId> = active_signaling_links
+        .remove(&peer_id)
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+    if let Some(conns) = raw_peer_connections.get(&peer_id) {
+        for (cid, _) in conns {
+            if relayed_connections.contains(cid) && !to_close.contains(cid) {
+                to_close.push(*cid);
+            }
+        }
+    }
+    let count = to_close.len();
+    for cid in to_close {
+        locally_closed_connections.insert(cid);
+        let _ = swarm.close_connection(cid);
+    }
+    count
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_internet_infrastructure(
+fn start_signaling_for_dcutr(
+    swarm: &mut Swarm<ShadowBehaviour>,
+    telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
+    local_peer_id: &str,
+    peer_id: PeerId,
+    signaling_addrs: Vec<Multiaddr>,
+    dcutr_punch_timeout: Duration,
+    event_type: &str,
+    reason: String,
+    pending_dials: &mut HashMap<PeerId, PendingDialAttempt>,
+    reply: oneshot::Sender<Result<(), String>>,
+) {
+    let peer_str = peer_id.to_string();
+    let now_ms = current_epoch_ms();
+    if let Ok(mut t) = telemetry.lock() {
+        t.mark_coordinating_nat_traversal(&peer_str, now_ms);
+        t.push_lifecycle_log(ConnectionLifecycleLog {
+            timestamp_ms: now_ms,
+            local_peer_id: local_peer_id.to_string(),
+            remote_peer_id: Some(peer_str.clone()),
+            connection_id: None,
+            remote_address: None,
+            discovery_generation: None,
+            event_type: event_type.to_string(),
+            connection_state: "CoordinatingNatTraversal".to_string(),
+            request_id: None,
+            approval_deadline_ms: None,
+            reason: Some(reason),
+            initiator: Some("local".to_string()),
+        });
+    }
+
+    let dial = DialOpts::peer_id(peer_id)
+        .addresses(signaling_addrs)
+        .condition(PeerCondition::Always)
+        .allocate_new_port()
+        .build();
+    let dial_conn_id = dial.connection_id();
+
+    match swarm.dial(dial) {
+        Ok(()) => {
+            pending_dials.insert(
+                peer_id,
+                PendingDialAttempt {
+                    current_dial_id: dial_conn_id,
+                    phase: DialPhase::SignalingForDcutr {
+                        dcutr_deadline: Instant::now() + dcutr_punch_timeout,
+                    },
+                    reply,
+                },
+            );
+        }
+        Err(err) => {
+            let msg = format_dial_error(&err, Some(&peer_id));
+            if let Ok(mut t) = telemetry.lock() {
+                t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+            }
+            let _ = reply.send(Err(msg));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_start_post_dcutr_approval(
+    peer_id: PeerId,
+    swarm: &mut Swarm<ShadowBehaviour>,
+    telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
+    local_peer_id: &str,
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+    pending_post_dcutr_approvals: &mut HashMap<PeerId, PendingPostDcutrApproval>,
+    pending_outbound_approvals: &mut HashMap<OutboundRequestId, PendingOutboundApproval>,
+) {
+    if peer_has_open_signaling(&peer_id, relayed_connections, raw_peer_connections) {
+        return;
+    }
+    let Some(pending) = pending_post_dcutr_approvals.remove(&peer_id) else {
+        return;
+    };
+
+    let peer_str = peer_id.to_string();
+    let now_ms = current_epoch_ms();
+    let direct_still_open = raw_peer_connections.get(&peer_id).is_some_and(|conns| {
+        conns
+            .iter()
+            .any(|(cid, _)| *cid == pending.direct_conn_id && !relayed_connections.contains(cid))
+    });
+
+    if !direct_still_open {
+        let msg =
+            "Direct TCP connection closed before peer approval could be requested.".to_string();
+        if let Ok(mut t) = telemetry.lock() {
+            t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+        }
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(Err(msg));
+        }
+        return;
+    }
+
+    let req_id = swarm.behaviour_mut().approval.send_request(
+        &peer_id,
+        ApprovalRequest {
+            protocol_version: 1,
+        },
+    );
+    let conn_str = pending.direct_conn_id.to_string();
+
+    if let Ok(mut t) = telemetry.lock() {
+        t.unapproved_connections.insert(
+            conn_str.clone(),
+            (peer_str.clone(), pending.direct_addr.clone()),
+        );
+        t.mark_pending_approval(&peer_str, Some(pending.direct_addr.clone()), now_ms);
+        t.push_lifecycle_log(ConnectionLifecycleLog {
+            timestamp_ms: now_ms,
+            local_peer_id: local_peer_id.to_string(),
+            remote_peer_id: Some(peer_str),
+            connection_id: Some(conn_str),
+            remote_address: Some(pending.direct_addr.clone()),
+            discovery_generation: None,
+            event_type: "DirectApprovalRequestedAfterNatPunch".to_string(),
+            connection_state: "WaitingForPeerApproval".to_string(),
+            request_id: None,
+            approval_deadline_ms: None,
+            reason: Some(
+                "Signaling circuit closed cleanly; sent Stage 2.4 approval request over verified direct TCP"
+                    .to_string(),
+            ),
+            initiator: Some("local".to_string()),
+        });
+    }
+
+    if let Some(reply) = pending.reply {
+        pending_outbound_approvals.insert(
+            req_id,
+            PendingOutboundApproval {
+                peer_id,
+                connection_id: pending.direct_conn_id,
+                remote_address: pending.direct_addr,
+                reply,
+            },
+        );
+    }
+}
+
+fn apply_bootstrap_configuration(
     swarm: &mut Swarm<ShadowBehaviour>,
     telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
     enabled: bool,
     bootstrap_peers: &[(PeerId, Multiaddr)],
-    relay_peers: &[(PeerId, Multiaddr)],
-    relay_listeners: &mut HashMap<PeerId, libp2p::core::transport::ListenerId>,
-    reserved_circuits: &mut HashMap<PeerId, Multiaddr>,
+    signaling_listeners: &mut HashMap<PeerId, libp2p::core::transport::ListenerId>,
+    signaling_circuits: &mut HashMap<PeerId, Multiaddr>,
+    active_signaling_links: &mut HashMap<PeerId, HashSet<ConnectionId>>,
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+    locally_closed_connections: &mut HashSet<ConnectionId>,
 ) {
-    let active_relays: HashSet<PeerId> = if enabled {
-        relay_peers.iter().map(|(p, _)| *p).collect()
+    let active_boot: HashSet<PeerId> = if enabled {
+        bootstrap_peers.iter().map(|(p, _)| *p).collect()
     } else {
         HashSet::new()
     };
 
-    let stale_listener_ids: Vec<PeerId> = relay_listeners
+    let stale_listener_ids: Vec<PeerId> = signaling_listeners
         .keys()
-        .filter(|pid| !active_relays.contains(pid))
+        .filter(|pid| !active_boot.contains(pid))
         .copied()
         .collect();
     for pid in stale_listener_ids {
-        if let Some(lid) = relay_listeners.remove(&pid) {
+        if let Some(lid) = signaling_listeners.remove(&pid) {
             let _ = swarm.remove_listener(lid);
         }
-        reserved_circuits.remove(&pid);
-        swarm.behaviour_mut().autonat.remove_server(&pid);
-        swarm
-            .behaviour_mut()
-            .keepalive
-            .set_infrastructure(pid, false);
+        signaling_circuits.remove(&pid);
     }
 
     if !enabled {
@@ -2035,53 +2298,22 @@ fn apply_internet_infrastructure(
                 .keepalive
                 .set_infrastructure(*pid, false);
         }
+        let signaling_peers: Vec<PeerId> = active_signaling_links.keys().copied().collect();
+        for pid in signaling_peers {
+            close_signaling_links_for_peer(
+                swarm,
+                pid,
+                relayed_connections,
+                raw_peer_connections,
+                active_signaling_links,
+                locally_closed_connections,
+            );
+        }
         return;
     }
 
-    for (pid, addr) in relay_peers {
-        swarm
-            .behaviour_mut()
-            .keepalive
-            .set_infrastructure(*pid, true);
-
-        // Defer `kad.add_address`, `kad.bootstrap()`, and `autonat.add_server()` for relay peers
-        // until `ReservationReqAccepted` completes so no concurrent Kademlia/AutoNAT dial to `pid`
-        // can race `relay::client`'s initial `Reserve` dial with `DialPeerConditionFalse`.
-        if !relay_listeners.contains_key(pid) {
-            let circuit_addr = ensure_peer_p2p_suffix(addr, *pid).with(Protocol::P2pCircuit);
-            match swarm.listen_on(circuit_addr) {
-                Ok(lid) => {
-                    relay_listeners.insert(*pid, lid);
-                    if let Ok(mut t) = telemetry.lock() {
-                        t.update_infrastructure_status(
-                            &pid.to_string(),
-                            true,
-                            InfrastructureStatus::Connecting,
-                            None,
-                            None,
-                        );
-                    }
-                }
-                Err(err) => {
-                    if let Ok(mut t) = telemetry.lock() {
-                        t.update_infrastructure_status(
-                            &pid.to_string(),
-                            true,
-                            InfrastructureStatus::Failed,
-                            None,
-                            Some(format!("Relay circuit listen failed: {err}")),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let mut dialed_non_relay_bootstrap = false;
+    let mut dialed_any = false;
     for (pid, addr) in bootstrap_peers {
-        if active_relays.contains(pid) && !reserved_circuits.contains_key(pid) {
-            continue;
-        }
         let base_addr = strip_trailing_p2p(addr);
         swarm
             .behaviour_mut()
@@ -2095,13 +2327,12 @@ fn apply_internet_infrastructure(
             .behaviour_mut()
             .autonat
             .add_server(*pid, Some(base_addr.clone()));
-        dialed_non_relay_bootstrap = true;
+        dialed_any = true;
 
         if swarm.is_connected(pid) {
             if let Ok(mut t) = telemetry.lock() {
-                t.update_infrastructure_status(
+                t.update_bootstrap_status(
                     &pid.to_string(),
-                    false,
                     InfrastructureStatus::Connected,
                     None,
                     None,
@@ -2109,9 +2340,8 @@ fn apply_internet_infrastructure(
             }
         } else {
             if let Ok(mut t) = telemetry.lock() {
-                t.update_infrastructure_status(
+                t.update_bootstrap_status(
                     &pid.to_string(),
-                    false,
                     InfrastructureStatus::Connecting,
                     None,
                     None,
@@ -2124,11 +2354,10 @@ fn apply_internet_infrastructure(
                 .build();
             if let Err(err) = swarm.dial(dial_opts) {
                 if let Ok(mut t) = telemetry.lock() {
-                    t.update_infrastructure_status(
+                    t.update_bootstrap_status(
                         &pid.to_string(),
-                        false,
                         InfrastructureStatus::Failed,
-                        None,
+                        Some(false),
                         Some(err.to_string()),
                     );
                 }
@@ -2136,7 +2365,7 @@ fn apply_internet_infrastructure(
         }
     }
 
-    if dialed_non_relay_bootstrap {
+    if dialed_any {
         let _ = swarm.behaviour_mut().kad.bootstrap();
     }
 }
@@ -2146,7 +2375,7 @@ fn publish_signed_presence(
     keypair: &Keypair,
     local_peer_id: &str,
     telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
-    reserved_circuits: &HashMap<PeerId, Multiaddr>,
+    signaling_circuits: &HashMap<PeerId, Multiaddr>,
 ) {
     let mut candidates: Vec<Multiaddr> = Vec::new();
     if let Ok(t) = telemetry.lock() {
@@ -2156,7 +2385,7 @@ fn publish_signed_presence(
             }
         }
     }
-    for circ in reserved_circuits.values() {
+    for circ in signaling_circuits.values() {
         candidates.push(circ.clone());
     }
     if candidates.is_empty() {
@@ -2211,8 +2440,8 @@ async fn run_swarm_loop(
     transfer_consent_timeout: Duration,
     mut internet_enabled: bool,
     mut bootstrap_peers: Vec<(PeerId, Multiaddr)>,
-    mut relay_peers: Vec<(PeerId, Multiaddr)>,
     autonat_only_global_ips: bool,
+    dcutr_punch_timeout: Duration,
     ready_tx: oneshot::Sender<Result<String, String>>,
     self_cmd_tx: mpsc::Sender<SwarmCommand>,
     shutdown_rx: &mut oneshot::Receiver<()>,
@@ -2220,6 +2449,8 @@ async fn run_swarm_loop(
 ) {
     let mut ready_sender = Some(ready_tx);
     let mut pending_dials: HashMap<PeerId, PendingDialAttempt> = HashMap::new();
+    let mut pending_post_dcutr_approvals: HashMap<PeerId, PendingPostDcutrApproval> =
+        HashMap::new();
     let mut pending_outbound_approvals: HashMap<OutboundRequestId, PendingOutboundApproval> =
         HashMap::new();
     let mut pending_inbound_approvals: HashMap<String, PendingInboundChannel> = HashMap::new();
@@ -2231,10 +2462,12 @@ async fn run_swarm_loop(
         kad::QueryId,
         (PeerId, Instant, oneshot::Sender<Result<(), String>>, bool),
     > = HashMap::new();
-    let mut relay_listeners: HashMap<PeerId, libp2p::core::transport::ListenerId> = HashMap::new();
-    let mut reserved_relay_circuits: HashMap<PeerId, Multiaddr> = HashMap::new();
-    let mut pending_dcutr_upgrades: HashMap<PeerId, (ConnectionId, Option<String>)> =
+    let mut signaling_listeners: HashMap<PeerId, libp2p::core::transport::ListenerId> =
         HashMap::new();
+    let mut signaling_circuits: HashMap<PeerId, Multiaddr> = HashMap::new();
+    let mut relayed_connections: HashSet<ConnectionId> = HashSet::new();
+    let mut active_signaling_links: HashMap<PeerId, HashSet<ConnectionId>> = HashMap::new();
+    let mut nat_punch_established_peers: HashSet<PeerId> = HashSet::new();
     let mut raw_peer_connections: HashMap<PeerId, Vec<(ConnectionId, String)>> = HashMap::new();
     let mut last_presence_publish: Option<Instant> = None;
     let mut pending_closes: Vec<(ConnectionId, Instant)> = Vec::new();
@@ -2244,22 +2477,41 @@ async fn run_swarm_loop(
     let mut sweep_interval = tokio::time::interval(Duration::from_millis(100));
 
     if internet_enabled {
-        apply_internet_infrastructure(
+        apply_bootstrap_configuration(
             &mut swarm,
             &telemetry,
             true,
             &bootstrap_peers,
-            &relay_peers,
-            &mut relay_listeners,
-            &mut reserved_relay_circuits,
+            &mut signaling_listeners,
+            &mut signaling_circuits,
+            &mut active_signaling_links,
+            &relayed_connections,
+            &raw_peer_connections,
+            &mut locally_closed_connections,
         );
     }
 
     loop {
         tokio::select! {
             _ = &mut *shutdown_rx => {
+                let sig_peers: Vec<PeerId> = active_signaling_links.keys().copied().collect();
+                for pid in sig_peers {
+                    close_signaling_links_for_peer(
+                        &mut swarm,
+                        pid,
+                        &relayed_connections,
+                        &raw_peer_connections,
+                        &mut active_signaling_links,
+                        &mut locally_closed_connections,
+                    );
+                }
                 for (_, attempt) in pending_dials.drain() {
                     let _ = attempt.reply.send(Err("Node stopped during connection attempt.".to_string()));
+                }
+                for (_, post) in pending_post_dcutr_approvals.drain() {
+                    if let Some(tx) = post.reply {
+                        let _ = tx.send(Err("Node stopped after NAT hole punch.".to_string()));
+                    }
                 }
                 for (_, pending) in pending_outbound_approvals.drain() {
                     let _ = pending.reply.send(Err("Node stopped during approval.".to_string()));
@@ -2286,63 +2538,137 @@ async fn run_swarm_loop(
                 }
                 pending_closes = still_waiting;
 
-                // Trigger Circuit Relay v2 fallback if a direct-first dial stalls on a silent NAT/firewall drop
+                // Step 3 -> Step 4: If direct TCP dial stalls, open ephemeral Circuit Relay v2
+                // signaling strictly to coordinate DCUtR NAT hole punching.
                 let timed_out_direct_peers: Vec<PeerId> = pending_dials
                     .iter()
                     .filter(|(_, a)| {
-                        !a.using_relay
-                            && !a.fallback_relayed.is_empty()
-                            && a.direct_deadline.is_some_and(|d| now >= d)
+                        matches!(
+                            a.phase,
+                            DialPhase::DirectFirst {
+                                direct_deadline: Some(d),
+                                ref signaling_addrs,
+                            } if !signaling_addrs.is_empty() && now >= d
+                        )
                     })
                     .map(|(pid, _)| *pid)
                     .collect();
                 for pid in timed_out_direct_peers {
-                    if let Some(mut attempt) = pending_dials.remove(&pid) {
-                        let relay_addrs = std::mem::take(&mut attempt.fallback_relayed);
-                        let first_relay_str =
-                            relay_addrs.first().map(|a| a.to_string()).unwrap_or_default();
-                        let now_ms = current_epoch_ms();
-                        if let Ok(mut t) = telemetry.lock() {
-                            t.mark_connecting(&pid.to_string(), Some(first_relay_str.clone()), now_ms);
-                            t.nat_traversal_summary = format!(
-                                "Direct dial timed out for {pid}; falling back to Circuit Relay v2"
+                    if let Some(attempt) = pending_dials.remove(&pid) {
+                        if let DialPhase::DirectFirst { mut signaling_addrs, .. } = attempt.phase {
+                            let addrs = std::mem::take(&mut signaling_addrs);
+                            start_signaling_for_dcutr(
+                                &mut swarm,
+                                &telemetry,
+                                &local_peer_id,
+                                pid,
+                                addrs,
+                                dcutr_punch_timeout,
+                                "DirectTimedOutCoordinatingNatTraversal",
+                                "Direct TCP timed out; opening ephemeral signaling channel for DCUtR hole punch".to_string(),
+                                &mut pending_dials,
+                                attempt.reply,
                             );
+                        }
+                    }
+                }
+
+                // Step 6: Abort and clean up stalled DCUtR hole punching (NEVER fall back to relay).
+                let timed_out_dcutr_peers: Vec<PeerId> = pending_dials
+                    .iter()
+                    .filter(|(_, a)| {
+                        matches!(
+                            a.phase,
+                            DialPhase::SignalingForDcutr { dcutr_deadline } if now >= dcutr_deadline
+                        )
+                    })
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                for pid in timed_out_dcutr_peers {
+                    if let Some(attempt) = pending_dials.remove(&pid) {
+                        let peer_str = pid.to_string();
+                        let now_ms = current_epoch_ms();
+                        close_signaling_links_for_peer(
+                            &mut swarm,
+                            pid,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            &mut active_signaling_links,
+                            &mut locally_closed_connections,
+                        );
+                        nat_punch_established_peers.remove(&pid);
+                        if !telemetry
+                            .lock()
+                            .ok()
+                            .is_some_and(|t| t.active_connections.contains_key(&peer_str))
+                        {
+                            swarm.behaviour_mut().keepalive.set_approved(pid, false);
+                            swarm.behaviour_mut().file_stream.set_peer_approved(pid, false);
+                        }
+                        let msg = "NAT traversal timed out waiting for direct peer hole punch; temporary signaling circuit closed (relayed file transfers are not permitted).".to_string();
+                        if let Ok(mut t) = telemetry.lock() {
+                            t.record_dcutr_failure(&peer_str, msg.clone(), now_ms);
                             t.push_lifecycle_log(ConnectionLifecycleLog {
                                 timestamp_ms: now_ms,
                                 local_peer_id: local_peer_id.clone(),
-                                remote_peer_id: Some(pid.to_string()),
+                                remote_peer_id: Some(peer_str),
                                 connection_id: None,
-                                remote_address: Some(first_relay_str),
+                                remote_address: None,
                                 discovery_generation: None,
-                                event_type: "DirectDialFailedFallbackRelay".to_string(),
-                                connection_state: "Connecting".to_string(),
+                                event_type: "DcutrTimedOutSignalingClosed".to_string(),
+                                connection_state: "DirectConnectionFailed".to_string(),
                                 request_id: None,
                                 approval_deadline_ms: None,
-                                reason: Some("Direct P2P attempt timed out; falling back to Circuit Relay v2".to_string()),
-                                initiator: Some("local".to_string()),
+                                reason: Some(msg.clone()),
+                                initiator: Some("system".to_string()),
                             });
                         }
-                        let relay_dial = DialOpts::peer_id(pid)
-                            .addresses(relay_addrs)
-                            .condition(PeerCondition::Always)
-                            .allocate_new_port()
-                            .build();
-                        let relay_conn_id = relay_dial.connection_id();
-                        match swarm.dial(relay_dial) {
-                            Ok(()) => {
-                                attempt.using_relay = true;
-                                attempt.current_dial_id = relay_conn_id;
-                                attempt.direct_deadline = None;
-                                pending_dials.insert(pid, attempt);
+                        let _ = attempt.reply.send(Err(msg));
+                    }
+                }
+
+                // Defensive check: if signaling links closed cleanly (or timed out waiting for close),
+                // ensure post-DCUtR direct approval either proceeds or fails cleanly without hanging.
+                let stalled_post_dcutr: Vec<PeerId> = pending_post_dcutr_approvals
+                    .iter()
+                    .filter(|(pid, post)| {
+                        !peer_has_open_signaling(pid, &relayed_connections, &raw_peer_connections)
+                            || now.saturating_duration_since(post.started_at) >= Duration::from_secs(3)
+                    })
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                for pid in stalled_post_dcutr {
+                    if peer_has_open_signaling(&pid, &relayed_connections, &raw_peer_connections) {
+                        if let Some(post) = pending_post_dcutr_approvals.remove(&pid) {
+                            close_signaling_links_for_peer(
+                                &mut swarm,
+                                pid,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut active_signaling_links,
+                                &mut locally_closed_connections,
+                            );
+                            locally_closed_connections.insert(post.direct_conn_id);
+                            let _ = swarm.close_connection(post.direct_conn_id);
+                            let msg = "Temporary signaling circuit failed to close cleanly before Stage 2.4 peer approval.".to_string();
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.record_connection_failed(&pid.to_string(), msg.clone(), current_epoch_ms());
                             }
-                            Err(err) => {
-                                let msg = format_dial_error(&err, Some(&pid));
-                                if let Ok(mut t) = telemetry.lock() {
-                                    t.record_connection_failed(&pid.to_string(), msg.clone(), now_ms);
-                                }
-                                let _ = attempt.reply.send(Err(msg));
+                            if let Some(tx) = post.reply {
+                                let _ = tx.send(Err(msg));
                             }
                         }
+                    } else {
+                        maybe_start_post_dcutr_approval(
+                            pid,
+                            &mut swarm,
+                            &telemetry,
+                            &local_peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            &mut pending_post_dcutr_approvals,
+                            &mut pending_outbound_approvals,
+                        );
                     }
                 }
 
@@ -2371,7 +2697,7 @@ async fn run_swarm_loop(
                         &keypair,
                         &local_peer_id,
                         &telemetry,
-                        &reserved_relay_circuits,
+                        &signaling_circuits,
                     );
                     last_presence_publish = Some(now);
                 }
@@ -2455,14 +2781,18 @@ async fn run_swarm_loop(
 
                 for (tid, peer_str) in expired_transfers {
                     if let Ok(peer) = PeerId::from_str(&peer_str) {
-                        swarm.behaviour_mut().peer_control.send_request(
-                            &peer,
-                            PeerControlMessage::TransferDecision {
-                                transfer_id: tid,
-                                accepted: false,
-                                reason: Some("Transfer consent request timed out.".to_string()),
-                            },
-                        );
+                        if find_open_direct_connection(&peer, &relayed_connections, &raw_peer_connections).is_some()
+                            && !peer_has_open_signaling(&peer, &relayed_connections, &raw_peer_connections)
+                        {
+                            swarm.behaviour_mut().peer_control.send_request(
+                                &peer,
+                                PeerControlMessage::TransferDecision {
+                                    transfer_id: tid,
+                                    accepted: false,
+                                    reason: Some("Transfer consent request timed out.".to_string()),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -2471,7 +2801,7 @@ async fn run_swarm_loop(
                     SwarmCommand::DialPeer {
                         peer_id,
                         direct_addresses,
-                        relayed_addresses,
+                        signaling_addresses,
                         reply,
                     } => {
                         let peer_str = peer_id.to_string();
@@ -2486,6 +2816,7 @@ async fn run_swarm_loop(
                             continue;
                         }
                         if pending_dials.contains_key(&peer_id)
+                            || pending_post_dcutr_approvals.contains_key(&peer_id)
                             || pending_outbound_approvals.values().any(|p| p.peer_id == peer_id)
                         {
                             let _ = reply.send(Err(
@@ -2494,11 +2825,24 @@ async fn run_swarm_loop(
                             continue;
                         }
 
-                        if swarm.is_connected(&peer_id) {
-                            if let Some((conn_id, remote_addr)) = raw_peer_connections
-                                .get(&peer_id)
-                                .and_then(|conns| conns.first().cloned())
-                            {
+                        // Ensure no temporary signaling circuit is kept open before dialing or approving directly.
+                        if peer_has_open_signaling(&peer_id, &relayed_connections, &raw_peer_connections) {
+                            close_signaling_links_for_peer(
+                                &mut swarm,
+                                peer_id,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut active_signaling_links,
+                                &mut locally_closed_connections,
+                            );
+                        }
+
+                        if !peer_has_open_signaling(&peer_id, &relayed_connections, &raw_peer_connections) {
+                            if let Some((conn_id, remote_addr)) = find_open_direct_connection(
+                                &peer_id,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                            ) {
                                 let req_id = swarm
                                     .behaviour_mut()
                                     .approval
@@ -2519,93 +2863,107 @@ async fn run_swarm_loop(
                             }
                         }
 
-                        let (dial_addrs, fallback_relayed, using_relay, log_reason) =
-                            if !direct_addresses.is_empty() {
-                                let first = direct_addresses[0].clone();
-                                (
-                                    direct_addresses,
-                                    relayed_addresses,
-                                    false,
-                                    format!("Direct dial attempt first: {first}"),
-                                )
-                            } else {
-                                let first = relayed_addresses.first().map(|a| a.to_string()).unwrap_or_default();
-                                (
-                                    relayed_addresses,
-                                    Vec::new(),
-                                    true,
-                                    format!("Dialing via Circuit Relay v2: {first}"),
-                                )
-                            };
-
-                        if let Ok(mut t) = telemetry.lock() {
-                            if using_relay {
-                                t.nat_traversal_summary = format!("Dialing {peer_id} via Circuit Relay v2 fallback");
-                            } else {
-                                t.nat_traversal_summary = format!("Attempting direct P2P dial to {peer_id}");
+                        if !direct_addresses.is_empty() {
+                            let first = direct_addresses[0].clone();
+                            let now_ms = current_epoch_ms();
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.mark_connecting(&peer_str, Some(first.to_string()), now_ms);
+                                t.nat_traversal_summary = format!("Attempting direct P2P TCP connection to {peer_id}");
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str.clone()),
+                                    connection_id: None,
+                                    remote_address: Some(first.to_string()),
+                                    discovery_generation: None,
+                                    event_type: "DirectDialInitiated".to_string(),
+                                    connection_state: "AttemptingDirectConnection".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(format!("Direct dial attempt first: {first}")),
+                                    initiator: Some("local".to_string()),
+                                });
                             }
-                            t.push_lifecycle_log(ConnectionLifecycleLog {
-                                timestamp_ms: current_epoch_ms(),
-                                local_peer_id: local_peer_id.clone(),
-                                remote_peer_id: Some(peer_id.to_string()),
-                                connection_id: None,
-                                remote_address: None,
-                                discovery_generation: None,
-                                event_type: "DialInitiated".to_string(),
-                                connection_state: "Connecting".to_string(),
-                                request_id: None,
-                                approval_deadline_ms: None,
-                                reason: Some(log_reason),
-                                initiator: Some("local".to_string()),
-                            });
-                        }
 
-                        let dial_opts = DialOpts::peer_id(peer_id)
-                            .addresses(dial_addrs)
-                            .condition(PeerCondition::Disconnected)
-                            .allocate_new_port()
-                            .build();
-                        let dial_conn_id = dial_opts.connection_id();
+                            let dial_opts = DialOpts::peer_id(peer_id)
+                                .addresses(direct_addresses)
+                                .condition(PeerCondition::Disconnected)
+                                .allocate_new_port()
+                                .build();
+                            let dial_conn_id = dial_opts.connection_id();
 
-                        match swarm.dial(dial_opts) {
-                            Ok(()) => {
-                                pending_dials.insert(
-                                    peer_id,
-                                    PendingDialAttempt {
-                                        current_dial_id: dial_conn_id,
-                                        direct_deadline: if !using_relay && !fallback_relayed.is_empty() {
-                                            Some(Instant::now() + DIRECT_DIAL_FALLBACK_TIMEOUT)
-                                        } else {
-                                            None
+                            match swarm.dial(dial_opts) {
+                                Ok(()) => {
+                                    let direct_deadline = if !signaling_addresses.is_empty() {
+                                        Some(Instant::now() + DIRECT_DIAL_FALLBACK_TIMEOUT)
+                                    } else {
+                                        None
+                                    };
+                                    pending_dials.insert(
+                                        peer_id,
+                                        PendingDialAttempt {
+                                            current_dial_id: dial_conn_id,
+                                            phase: DialPhase::DirectFirst {
+                                                signaling_addrs: signaling_addresses,
+                                                direct_deadline,
+                                            },
+                                            reply,
                                         },
-                                        fallback_relayed,
-                                        using_relay,
-                                        reply,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                let msg = format_dial_error(&err, Some(&peer_id));
-                                let now_ms = current_epoch_ms();
-                                if let Ok(mut t) = telemetry.lock() {
-                                    t.record_connection_failed(&peer_id.to_string(), msg.clone(), now_ms);
-                                    t.push_lifecycle_log(ConnectionLifecycleLog {
-                                        timestamp_ms: now_ms,
-                                        local_peer_id: local_peer_id.clone(),
-                                        remote_peer_id: Some(peer_id.to_string()),
-                                        connection_id: None,
-                                        remote_address: None,
-                                        discovery_generation: None,
-                                        event_type: "DialFailure".to_string(),
-                                        connection_state: "Failed".to_string(),
-                                        request_id: None,
-                                        approval_deadline_ms: None,
-                                        reason: Some(msg.clone()),
-                                        initiator: Some("local".to_string()),
-                                    });
+                                    );
                                 }
-                                let _ = reply.send(Err(msg));
+                                Err(err) => {
+                                    let msg = format_dial_error(&err, Some(&peer_id));
+                                    if !signaling_addresses.is_empty() {
+                                        start_signaling_for_dcutr(
+                                            &mut swarm,
+                                            &telemetry,
+                                            &local_peer_id,
+                                            peer_id,
+                                            signaling_addresses,
+                                            dcutr_punch_timeout,
+                                            "DirectFailedCoordinatingNatTraversal",
+                                            format!("Direct dial error ({msg}); opening ephemeral signaling for DCUtR"),
+                                            &mut pending_dials,
+                                            reply,
+                                        );
+                                    } else {
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: None,
+                                                remote_address: None,
+                                                discovery_generation: None,
+                                                event_type: "DialFailure".to_string(),
+                                                connection_state: "DirectConnectionFailed".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some(msg.clone()),
+                                                initiator: Some("local".to_string()),
+                                            });
+                                        }
+                                        let _ = reply.send(Err(msg));
+                                    }
+                                }
                             }
+                        } else if !signaling_addresses.is_empty() {
+                            start_signaling_for_dcutr(
+                                &mut swarm,
+                                &telemetry,
+                                &local_peer_id,
+                                peer_id,
+                                signaling_addresses,
+                                dcutr_punch_timeout,
+                                "CoordinatingNatTraversalDial",
+                                "Peer has no reachable public TCP address; opening ephemeral DCUtR signaling circuit".to_string(),
+                                &mut pending_dials,
+                                reply,
+                            );
+                        } else {
+                            let msg = NetworkError::PeerNotDiscovered(peer_str).to_string();
+                            let _ = reply.send(Err(msg));
                         }
                     }
                     SwarmCommand::AcceptRequest { request_id, reply } => {
@@ -2615,6 +2973,27 @@ async fn run_swarm_loop(
                             ));
                             continue;
                         };
+
+                        if relayed_connections.contains(&pending.connection_id)
+                            || pending.remote_address.contains("/p2p-circuit")
+                        {
+                            let _ = swarm.behaviour_mut().approval.send_response(
+                                pending.channel,
+                                ApprovalResponse::Rejected {
+                                    reason: "Security violation: relayed signaling circuits cannot be approved."
+                                        .to_string(),
+                                },
+                            );
+                            locally_closed_connections.insert(pending.connection_id);
+                            let _ = swarm.close_connection(pending.connection_id);
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.pending_requests.remove(&request_id);
+                            }
+                            let _ = reply.send(Err(
+                                "Refused to approve non-direct connection.".to_string(),
+                            ));
+                            continue;
+                        }
 
                         if Instant::now() >= pending.expires_at {
                             let _ = swarm
@@ -2628,6 +3007,16 @@ async fn run_swarm_loop(
                             let _ = reply.send(Err("Approval request expired.".to_string()));
                             continue;
                         }
+
+                        // Ensure no temporary DCUtR signaling link lingers on this peer after direct approval.
+                        close_signaling_links_for_peer(
+                            &mut swarm,
+                            pending.peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            &mut active_signaling_links,
+                            &mut locally_closed_connections,
+                        );
 
                         if swarm
                             .behaviour_mut()
@@ -2648,22 +3037,25 @@ async fn run_swarm_loop(
                         let now_ms = current_epoch_ms();
                         let peer_str = pending.peer_id.to_string();
                         let conn_str = pending.connection_id.to_string();
-                        let pending_upgrade = pending_dcutr_upgrades.remove(&pending.peer_id);
+                        let via_nat_punch = nat_punch_established_peers.contains(&pending.peer_id);
+                        let diag = if via_nat_punch {
+                            Some("Direct P2P TCP verified after DCUtR hole punch; temporary signaling circuit closed.".to_string())
+                        } else {
+                            None
+                        };
                         if let Ok(mut t) = telemetry.lock() {
                             t.pending_requests.remove(&request_id);
-                            t.record_approved_connection(
+                            if let Err(err) = t.record_approved_direct_connection(
                                 &peer_str,
                                 &conn_str,
                                 pending.remote_address,
+                                false,
+                                via_nat_punch,
+                                diag,
                                 now_ms,
-                            );
-                            if let Some((up_conn_id, up_addr)) = pending_upgrade {
-                                t.record_dcutr_upgrade(
-                                    &peer_str,
-                                    &up_conn_id.to_string(),
-                                    up_addr,
-                                    now_ms,
-                                );
+                            ) {
+                                let _ = reply.send(Err(err));
+                                continue;
                             }
                             t.push_lifecycle_log(ConnectionLifecycleLog {
                                 timestamp_ms: now_ms,
@@ -2673,10 +3065,10 @@ async fn run_swarm_loop(
                                 remote_address: None,
                                 discovery_generation: None,
                                 event_type: "ApprovalAccepted".to_string(),
-                                connection_state: "Connected".to_string(),
+                                connection_state: "ConnectedDirectly".to_string(),
                                 request_id: Some(request_id),
                                 approval_deadline_ms: Some(pending.expires_at_ms),
-                                reason: Some("Approval response sent: Accepted".to_string()),
+                                reason: Some("Approval response sent over direct TCP: Accepted".to_string()),
                                 initiator: Some("local".to_string()),
                             });
                         }
@@ -2727,7 +3119,15 @@ async fn run_swarm_loop(
                             });
                         }
 
-                        pending_dcutr_upgrades.remove(&pending.peer_id);
+                        nat_punch_established_peers.remove(&pending.peer_id);
+                        close_signaling_links_for_peer(
+                            &mut swarm,
+                            pending.peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            &mut active_signaling_links,
+                            &mut locally_closed_connections,
+                        );
                         locally_disconnected_peers.insert(pending.peer_id);
                         pending_closes.push((pending.connection_id, Instant::now() + Duration::from_millis(60)));
                         let _ = reply.send(Ok(()));
@@ -2735,6 +3135,23 @@ async fn run_swarm_loop(
                     SwarmCommand::DisconnectPeer { peer_id, reply } => {
                         swarm.behaviour_mut().keepalive.set_approved(peer_id, false);
                         swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, false);
+                        nat_punch_established_peers.remove(&peer_id);
+                        close_signaling_links_for_peer(
+                            &mut swarm,
+                            peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            &mut active_signaling_links,
+                            &mut locally_closed_connections,
+                        );
+                        if let Some(attempt) = pending_dials.remove(&peer_id) {
+                            let _ = attempt.reply.send(Err("Connection cancelled by user.".to_string()));
+                        }
+                        if let Some(post) = pending_post_dcutr_approvals.remove(&peer_id) {
+                            if let Some(tx) = post.reply {
+                                let _ = tx.send(Err("Connection cancelled by user.".to_string()));
+                            }
+                        }
                         if !swarm.is_connected(&peer_id) {
                             let _ = reply.send(Err("Peer is not currently connected.".to_string()));
                             continue;
@@ -2774,12 +3191,32 @@ async fn run_swarm_loop(
                                 }
                             }
                         } else {
-                            // Stop mDNS responder sockets immediately and broadcast RFC 6762 TTL=0 goodbye,
-                            // while preserving approved peer connections.
                             swarm.behaviour_mut().mdns.disable_and_goodbye().await;
-                            let connected_peer_ids: Vec<PeerId> =
-                                swarm.connected_peers().copied().collect();
-                            for peer in connected_peer_ids {
+                            let approved_direct_peers: Vec<PeerId> = {
+                                let t_guard = telemetry.lock().ok();
+                                swarm
+                                    .connected_peers()
+                                    .copied()
+                                    .filter(|peer| {
+                                        let peer_str = peer.to_string();
+                                        t_guard.as_ref().is_some_and(|t| {
+                                            t.active_connections.contains_key(&peer_str)
+                                                && !t.is_infrastructure_peer(&peer_str)
+                                        }) && find_open_direct_connection(
+                                            peer,
+                                            &relayed_connections,
+                                            &raw_peer_connections,
+                                        )
+                                        .is_some()
+                                            && !peer_has_open_signaling(
+                                                peer,
+                                                &relayed_connections,
+                                                &raw_peer_connections,
+                                            )
+                                    })
+                                    .collect()
+                            };
+                            for peer in approved_direct_peers {
                                 let peer_str = peer.to_string();
                                 swarm.behaviour_mut().peer_control.send_request(
                                     &peer,
@@ -2831,32 +3268,38 @@ async fn run_swarm_loop(
                                     "Enabled Internet-wide P2P connectivity",
                                 );
                             }
-                            apply_internet_infrastructure(
+                            apply_bootstrap_configuration(
                                 &mut swarm,
                                 &telemetry,
                                 true,
                                 &bootstrap_peers,
-                                &relay_peers,
-                                &mut relay_listeners,
-                                &mut reserved_relay_circuits,
+                                &mut signaling_listeners,
+                                &mut signaling_circuits,
+                                &mut active_signaling_links,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut locally_closed_connections,
                             );
                             publish_signed_presence(
                                 &mut swarm,
                                 &keypair,
                                 &local_peer_id,
                                 &telemetry,
-                                &reserved_relay_circuits,
+                                &signaling_circuits,
                             );
                             last_presence_publish = Some(Instant::now());
                         } else {
-                            apply_internet_infrastructure(
+                            apply_bootstrap_configuration(
                                 &mut swarm,
                                 &telemetry,
                                 false,
                                 &bootstrap_peers,
-                                &relay_peers,
-                                &mut relay_listeners,
-                                &mut reserved_relay_circuits,
+                                &mut signaling_listeners,
+                                &mut signaling_circuits,
+                                &mut active_signaling_links,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut locally_closed_connections,
                             );
                             if let Ok(mut t) = telemetry.lock() {
                                 t.set_internet_connectivity_disabled(
@@ -2868,37 +3311,37 @@ async fn run_swarm_loop(
                         }
                         let _ = reply.send(Ok(()));
                     }
-                    SwarmCommand::UpdateInternetConfig {
+                    SwarmCommand::UpdateBootstrapConfig {
                         bootstrap_peers: new_boot,
-                        relay_peers: new_relays,
                         reply,
                     } => {
-                        // Clean up old infra peer flags before replacing config
-                        for (pid, _) in bootstrap_peers.iter().chain(relay_peers.iter()) {
+                        for (pid, _) in &bootstrap_peers {
                             swarm.behaviour_mut().keepalive.set_infrastructure(*pid, false);
                             swarm.behaviour_mut().autonat.remove_server(pid);
                         }
                         bootstrap_peers = new_boot;
-                        relay_peers = new_relays;
                         if let Ok(mut t) = telemetry.lock() {
-                            t.sync_configured_infrastructure(&bootstrap_peers, &relay_peers);
+                            t.sync_configured_bootstrap(&bootstrap_peers);
                         }
                         if internet_enabled {
-                            apply_internet_infrastructure(
+                            apply_bootstrap_configuration(
                                 &mut swarm,
                                 &telemetry,
                                 true,
                                 &bootstrap_peers,
-                                &relay_peers,
-                                &mut relay_listeners,
-                                &mut reserved_relay_circuits,
+                                &mut signaling_listeners,
+                                &mut signaling_circuits,
+                                &mut active_signaling_links,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut locally_closed_connections,
                             );
                             publish_signed_presence(
                                 &mut swarm,
                                 &keypair,
                                 &local_peer_id,
                                 &telemetry,
-                                &reserved_relay_circuits,
+                                &signaling_circuits,
                             );
                         }
                         let _ = reply.send(Ok(()));
@@ -2913,32 +3356,66 @@ async fn run_swarm_loop(
                     }
                     SwarmCommand::RefreshInternetConnectivity { reply } => {
                         if internet_enabled {
-                            apply_internet_infrastructure(
+                            apply_bootstrap_configuration(
                                 &mut swarm,
                                 &telemetry,
                                 true,
                                 &bootstrap_peers,
-                                &relay_peers,
-                                &mut relay_listeners,
-                                &mut reserved_relay_circuits,
+                                &mut signaling_listeners,
+                                &mut signaling_circuits,
+                                &mut active_signaling_links,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut locally_closed_connections,
                             );
                             publish_signed_presence(
                                 &mut swarm,
                                 &keypair,
                                 &local_peer_id,
                                 &telemetry,
-                                &reserved_relay_circuits,
+                                &signaling_circuits,
                             );
                             last_presence_publish = Some(Instant::now());
                         }
                         let _ = reply.send(Ok(()));
                     }
                     SwarmCommand::SendPeerControl { peer_id, message, reply } => {
+                        if peer_has_open_signaling(&peer_id, &relayed_connections, &raw_peer_connections)
+                            || find_open_direct_connection(&peer_id, &relayed_connections, &raw_peer_connections).is_none()
+                        {
+                            let _ = reply.send(Err(
+                                "Peer control messages require an active direct P2P TCP connection and are blocked on signaling circuits."
+                                    .to_string(),
+                            ));
+                            continue;
+                        }
                         let req_id = swarm
                             .behaviour_mut()
                             .peer_control
                             .send_request(&peer_id, message);
                         pending_control_replies.insert(req_id, reply);
+                    }
+                    #[cfg(test)]
+                    SwarmCommand::InjectPunchCandidateForTest { reply } => {
+                        use libp2p::swarm::{FromSwarm, NetworkBehaviour, NewExternalAddrCandidate};
+                        let listen_addrs: Vec<String> = telemetry
+                            .lock()
+                            .ok()
+                            .map(|t| t.listening_addresses.clone())
+                            .unwrap_or_default();
+                        for raw in listen_addrs {
+                            let rewritten = raw
+                                .replace("/ip4/0.0.0.0/", "/ip4/127.0.0.1/")
+                                .replace("/ip6/::/", "/ip6/::1/");
+                            if let Ok(ma) = rewritten.parse::<Multiaddr>() {
+                                swarm.behaviour_mut().dcutr.on_swarm_event(
+                                    FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate {
+                                        addr: &ma,
+                                    }),
+                                );
+                            }
+                        }
+                        let _ = reply.send(());
                     }
                 }
             }
@@ -2947,18 +3424,17 @@ async fn run_swarm_loop(
                     SwarmEvent::NewListenAddr { address, .. } => {
                         let addr_str = address.to_string();
                         if is_relayed_multiaddr(&address) {
-                            if let Some(relay_pid) = extract_relay_peer_from_circuit(&address) {
+                            if let Some(boot_pid) = extract_relay_peer_from_circuit(&address) {
                                 let full_circ = ensure_peer_p2p_suffix(
                                     &address,
                                     keypair.public().to_peer_id(),
                                 );
-                                reserved_relay_circuits.insert(relay_pid, full_circ.clone());
+                                signaling_circuits.insert(boot_pid, full_circ);
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.update_infrastructure_status(
-                                        &relay_pid.to_string(),
-                                        true,
-                                        InfrastructureStatus::Reserved,
-                                        Some(full_circ.to_string()),
+                                    t.update_bootstrap_status(
+                                        &boot_pid.to_string(),
+                                        InfrastructureStatus::Connected,
+                                        Some(true),
                                         None,
                                     );
                                 }
@@ -2968,7 +3444,7 @@ async fn run_swarm_loop(
                                         &keypair,
                                         &local_peer_id,
                                         &telemetry,
-                                        &reserved_relay_circuits,
+                                        &signaling_circuits,
                                     );
                                 }
                             }
@@ -2987,14 +3463,13 @@ async fn run_swarm_loop(
                     SwarmEvent::ExpiredListenAddr { address, .. } => {
                         let addr_str = address.to_string();
                         if is_relayed_multiaddr(&address) {
-                            if let Some(relay_pid) = extract_relay_peer_from_circuit(&address) {
-                                reserved_relay_circuits.remove(&relay_pid);
+                            if let Some(boot_pid) = extract_relay_peer_from_circuit(&address) {
+                                signaling_circuits.remove(&boot_pid);
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.update_infrastructure_status(
-                                        &relay_pid.to_string(),
-                                        true,
-                                        InfrastructureStatus::Connecting,
-                                        None,
+                                    t.update_bootstrap_status(
+                                        &boot_pid.to_string(),
+                                        InfrastructureStatus::Connected,
+                                        Some(false),
                                         None,
                                     );
                                 }
@@ -3016,7 +3491,7 @@ async fn run_swarm_loop(
                                 &keypair,
                                 &local_peer_id,
                                 &telemetry,
-                                &reserved_relay_circuits,
+                                &signaling_circuits,
                             );
                         }
                     }
@@ -3027,14 +3502,15 @@ async fn run_swarm_loop(
                     }
                     SwarmEvent::ListenerError { listener_id, error } => {
                         let err_msg = error.to_string();
-                        if let Some((relay_pid, _)) = relay_listeners.iter().find(|(_, lid)| **lid == listener_id) {
+                        if let Some((boot_pid, _)) =
+                            signaling_listeners.iter().find(|(_, lid)| **lid == listener_id)
+                        {
                             if let Ok(mut t) = telemetry.lock() {
-                                t.update_infrastructure_status(
-                                    &relay_pid.to_string(),
-                                    true,
-                                    InfrastructureStatus::Failed,
-                                    None,
-                                    Some(format!("Relay listener error: {err_msg}")),
+                                t.update_bootstrap_status(
+                                    &boot_pid.to_string(),
+                                    InfrastructureStatus::Connected,
+                                    Some(false),
+                                    Some(format!("DCUtR signaling rendezvous warning: {err_msg}")),
                                 );
                             }
                         } else {
@@ -3047,31 +3523,29 @@ async fn run_swarm_loop(
                         }
                     }
                     SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
-                        if let Err(err) = reason {
+                        if let Some(boot_pid) = signaling_listeners
+                            .iter()
+                            .find(|(_, lid)| **lid == listener_id)
+                            .map(|(pid, _)| *pid)
+                        {
+                            signaling_listeners.remove(&boot_pid);
+                            signaling_circuits.remove(&boot_pid);
+                            let err_opt = reason.err().map(|e| format!("Signaling listener closed: {e}"));
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.update_bootstrap_status(
+                                    &boot_pid.to_string(),
+                                    InfrastructureStatus::Connected,
+                                    Some(false),
+                                    err_opt,
+                                );
+                            }
+                        } else if let Err(err) = reason {
                             let err_msg = err.to_string();
-                            if let Some(relay_pid) = relay_listeners
-                                .iter()
-                                .find(|(_, lid)| **lid == listener_id)
-                                .map(|(pid, _)| *pid)
-                            {
-                                relay_listeners.remove(&relay_pid);
-                                reserved_relay_circuits.remove(&relay_pid);
-                                if let Ok(mut t) = telemetry.lock() {
-                                    t.update_infrastructure_status(
-                                        &relay_pid.to_string(),
-                                        true,
-                                        InfrastructureStatus::Failed,
-                                        None,
-                                        Some(format!("Relay reservation closed: {err_msg}")),
-                                    );
-                                }
-                            } else {
-                                if let Ok(mut t) = telemetry.lock() {
-                                    t.last_error = Some(err_msg.clone());
-                                }
-                                if let Some(tx) = ready_sender.take() {
-                                    let _ = tx.send(Err(err_msg));
-                                }
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.last_error = Some(err_msg.clone());
+                            }
+                            if let Some(tx) = ready_sender.take() {
+                                let _ = tx.send(Err(err_msg));
                             }
                         }
                     }
@@ -3081,6 +3555,7 @@ async fn run_swarm_loop(
                         endpoint,
                         ..
                     } => {
+                        let is_relayed = endpoint.is_relayed();
                         let remote_multiaddr = endpoint.get_remote_address().clone();
                         let remote_addr = remote_multiaddr.to_string();
                         let peer_str = peer_id.to_string();
@@ -3090,6 +3565,9 @@ async fn run_swarm_loop(
                             .entry(peer_id)
                             .or_default()
                             .push((connection_id, remote_addr.clone()));
+                        if is_relayed {
+                            relayed_connections.insert(connection_id);
+                        }
 
                         let is_infra = telemetry
                             .lock()
@@ -3097,10 +3575,8 @@ async fn run_swarm_loop(
                             .is_some_and(|t| t.is_infrastructure_peer(&peer_str));
 
                         if is_infra {
-                            // Infrastructure bootstrap / relay peer: NEVER auto-approve file_stream
-                            // and NEVER raise an incoming user connection approval modal.
                             swarm.behaviour_mut().keepalive.set_infrastructure(peer_id, true);
-                            if !is_relayed_multiaddr(&remote_multiaddr) {
+                            if !is_relayed {
                                 let clean_remote = strip_trailing_p2p(&remote_multiaddr);
                                 swarm.behaviour_mut().kad.add_address(&peer_id, clean_remote.clone());
                                 swarm
@@ -3109,9 +3585,8 @@ async fn run_swarm_loop(
                                     .add_server(peer_id, Some(clean_remote));
                             }
                             if let Ok(mut t) = telemetry.lock() {
-                                t.update_infrastructure_status(
+                                t.update_bootstrap_status(
                                     &peer_str,
-                                    false,
                                     InfrastructureStatus::Connected,
                                     None,
                                     None,
@@ -3121,15 +3596,97 @@ async fn run_swarm_loop(
                             continue;
                         }
 
-                        match endpoint {
-                            ConnectedPoint::Dialer { .. } => {
-                                if let Some(attempt) = pending_dials.remove(&peer_id) {
+                        if is_relayed {
+                            // Ephemeral `/p2p-circuit` signaling link: ONLY permitted to coordinate DCUtR.
+                            // NEVER approve for file_stream, keepalive, approval, or active_connections.
+                            if let Some(post) = pending_post_dcutr_approvals.get(&peer_id) {
+                                // Direct TCP already exists; reject redundant circuit immediately.
+                                let _ = post;
+                                locally_closed_connections.insert(connection_id);
+                                let _ = swarm.close_connection(connection_id);
+                                continue;
+                            }
+                            let already_approved = telemetry
+                                .lock()
+                                .ok()
+                                .is_some_and(|t| t.active_connections.contains_key(&peer_str));
+                            if already_approved {
+                                locally_closed_connections.insert(connection_id);
+                                let _ = swarm.close_connection(connection_id);
+                                continue;
+                            }
+
+                            active_signaling_links
+                                .entry(peer_id)
+                                .or_default()
+                                .insert(connection_id);
+
+                            if let Some(attempt) = pending_dials.get(&peer_id) {
+                                if matches!(attempt.phase, DialPhase::DirectFirst { .. }) {
+                                    // DirectFirst should never stay on a relayed connection.
+                                    locally_closed_connections.insert(connection_id);
+                                    let _ = swarm.close_connection(connection_id);
+                                    continue;
+                                }
+                            }
+
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.open_signaling_connections += 1;
+                                if !t.connection_states.get(&peer_str).is_some_and(|s| {
+                                    matches!(s.state, PeerConnectionState::Connecting)
+                                }) {
+                                    t.mark_coordinating_nat_traversal(&peer_str, now_ms);
+                                }
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str.clone()),
+                                    remote_address: None,
+                                    discovery_generation: None,
+                                    event_type: if matches!(endpoint, ConnectedPoint::Dialer { .. }) {
+                                        "SignalingCircuitOutbound".to_string()
+                                    } else {
+                                        "SignalingCircuitInbound".to_string()
+                                    },
+                                    connection_state: "CoordinatingNatTraversal".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(
+                                        "Opened temporary signaling-only circuit for DCUtR NAT hole punching (application traffic forbidden)"
+                                            .to_string(),
+                                    ),
+                                    initiator: Some(
+                                        if matches!(endpoint, ConnectedPoint::Dialer { .. }) {
+                                            "local"
+                                        } else {
+                                            "remote"
+                                        }
+                                        .to_string(),
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
+
+                        // Genuinely direct TCP connection established (!is_relayed)
+                        if let Some(attempt) = pending_dials.remove(&peer_id) {
+                            match attempt.phase {
+                                DialPhase::DirectFirst { .. } => {
                                     if let Err(err) = verify_expected_peer_id(&peer_id, &peer_id) {
                                         let _ = attempt.reply.send(Err(err));
                                         locally_closed_connections.insert(connection_id);
                                         let _ = swarm.close_connection(connection_id);
                                         continue;
                                     }
+                                    close_signaling_links_for_peer(
+                                        &mut swarm,
+                                        peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut active_signaling_links,
+                                        &mut locally_closed_connections,
+                                    );
 
                                     let req_id = swarm
                                         .behaviour_mut()
@@ -3151,19 +3708,11 @@ async fn run_swarm_loop(
                                             connection_id: Some(conn_str),
                                             remote_address: Some(remote_addr.clone()),
                                             discovery_generation: None,
-                                            event_type: if attempt.using_relay {
-                                                "NoiseAuthenticatedOutboundRelay".to_string()
-                                            } else {
-                                                "NoiseAuthenticatedOutbound".to_string()
-                                            },
-                                            connection_state: "PendingApproval".to_string(),
+                                            event_type: "NoiseAuthenticatedOutboundDirect".to_string(),
+                                            connection_state: "WaitingForPeerApproval".to_string(),
                                             request_id: None,
                                             approval_deadline_ms: None,
-                                            reason: Some(if attempt.using_relay {
-                                                "Noise completed over Circuit Relay v2; approval request sent".to_string()
-                                            } else {
-                                                "Noise completed; approval request sent".to_string()
-                                            }),
+                                            reason: Some("Noise completed over direct TCP; approval request sent".to_string()),
                                             initiator: Some("local".to_string()),
                                         });
                                     }
@@ -3177,51 +3726,97 @@ async fn run_swarm_loop(
                                             reply: attempt.reply,
                                         },
                                     );
-                                } else if let Ok(mut t) = telemetry.lock() {
-                                    // Secondary outbound connection (e.g., DCUtR direct hole-punch upgrade)
-                                    if t.active_connections.contains_key(&peer_str) {
-                                        swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
-                                        swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, true);
-                                        t.record_approved_connection(
+                                }
+                                DialPhase::SignalingForDcutr { .. } => {
+                                    // Direct TCP established while coordinating DCUtR NAT traversal!
+                                    // Close all temporary signaling circuits first before requesting Stage 2.4 approval.
+                                    nat_punch_established_peers.insert(peer_id);
+                                    close_signaling_links_for_peer(
+                                        &mut swarm,
+                                        peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut active_signaling_links,
+                                        &mut locally_closed_connections,
+                                    );
+                                    if let Ok(mut t) = telemetry.lock() {
+                                        t.unapproved_connections
+                                            .insert(conn_str.clone(), (peer_str.clone(), remote_addr.clone()));
+                                        t.mark_establishing_direct_after_dcutr(
                                             &peer_str,
-                                            &conn_str,
-                                            remote_addr,
+                                            Some(remote_addr.clone()),
                                             now_ms,
                                         );
-                                    } else {
-                                        t.unapproved_connections.insert(conn_str, (peer_str, remote_addr));
                                     }
+                                    pending_post_dcutr_approvals.insert(
+                                        peer_id,
+                                        PendingPostDcutrApproval {
+                                            direct_conn_id: connection_id,
+                                            direct_addr: remote_addr,
+                                            started_at: Instant::now(),
+                                            reply: Some(attempt.reply),
+                                        },
+                                    );
+                                    maybe_start_post_dcutr_approval(
+                                        peer_id,
+                                        &mut swarm,
+                                        &telemetry,
+                                        &local_peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut pending_post_dcutr_approvals,
+                                        &mut pending_outbound_approvals,
+                                    );
                                 }
                             }
-                            ConnectedPoint::Listener { .. } => {
-                                if let Ok(mut t) = telemetry.lock() {
-                                    if t.active_connections.contains_key(&peer_str) {
-                                        swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
-                                        swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, true);
-                                        t.record_approved_connection(
-                                            &peer_str,
-                                            &conn_str,
-                                            remote_addr,
-                                            now_ms,
-                                        );
-                                    } else {
-                                        t.unapproved_connections.insert(conn_str.clone(), (peer_str.clone(), remote_addr));
-                                        t.push_lifecycle_log(ConnectionLifecycleLog {
-                                            timestamp_ms: now_ms,
-                                            local_peer_id: local_peer_id.clone(),
-                                            remote_peer_id: Some(peer_str),
-                                            connection_id: Some(conn_str),
-                                            remote_address: None,
-                                            discovery_generation: None,
-                                            event_type: "NoiseAuthenticatedInbound".to_string(),
-                                            connection_state: "Unapproved".to_string(),
-                                            request_id: None,
-                                            approval_deadline_ms: None,
-                                            reason: Some("Awaiting approval request".to_string()),
-                                            initiator: Some("remote".to_string()),
-                                        });
-                                    }
+                        } else if let Ok(mut t) = telemetry.lock() {
+                            if t.active_connections.contains_key(&peer_str) {
+                                swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
+                                swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, true);
+                                let _ = t.record_approved_direct_connection(
+                                    &peer_str,
+                                    &conn_str,
+                                    remote_addr,
+                                    false,
+                                    nat_punch_established_peers.contains(&peer_id),
+                                    None,
+                                    now_ms,
+                                );
+                            } else {
+                                t.unapproved_connections.insert(conn_str.clone(), (peer_str.clone(), remote_addr.clone()));
+                                if !active_signaling_links
+                                    .get(&peer_id)
+                                    .is_none_or(|s| s.is_empty())
+                                {
+                                    // Direct link established on receiver/punch-acceptor side while signaling was active.
+                                    nat_punch_established_peers.insert(peer_id);
+                                    t.mark_establishing_direct_after_dcutr(
+                                        &peer_str,
+                                        Some(remote_addr.clone()),
+                                        now_ms,
+                                    );
                                 }
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: now_ms,
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str),
+                                    remote_address: Some(remote_addr),
+                                    discovery_generation: None,
+                                    event_type: "NoiseAuthenticatedInboundDirect".to_string(),
+                                    connection_state: "Unapproved".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some("Direct TCP Noise authenticated; awaiting approval request".to_string()),
+                                    initiator: Some(
+                                        if matches!(endpoint, ConnectedPoint::Dialer { .. }) {
+                                            "local"
+                                        } else {
+                                            "remote"
+                                        }
+                                        .to_string(),
+                                    ),
+                                });
                             }
                         }
                     }
@@ -3235,6 +3830,13 @@ async fn run_swarm_loop(
                         let conn_str = connection_id.to_string();
                         let peer_str = peer_id.to_string();
                         let now_ms = current_epoch_ms();
+                        let was_relayed = relayed_connections.remove(&connection_id);
+                        if let Some(links) = active_signaling_links.get_mut(&peer_id) {
+                            links.remove(&connection_id);
+                            if links.is_empty() {
+                                active_signaling_links.remove(&peer_id);
+                            }
+                        }
                         if let Some(conns) = raw_peer_connections.get_mut(&peer_id) {
                             conns.retain(|(cid, _)| cid != &connection_id);
                             if conns.is_empty() {
@@ -3248,28 +3850,45 @@ async fn run_swarm_loop(
                         if num_established == 0 {
                             swarm.behaviour_mut().keepalive.set_approved(peer_id, false);
                             swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, false);
-                            pending_dcutr_upgrades.remove(&peer_id);
+                            nat_punch_established_peers.remove(&peer_id);
 
                             let is_infra = telemetry
                                 .lock()
                                 .ok()
                                 .is_some_and(|t| t.is_infrastructure_peer(&peer_str));
                             if is_infra {
-                                reserved_relay_circuits.remove(&peer_id);
+                                signaling_circuits.remove(&peer_id);
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.update_infrastructure_status(
+                                    t.update_bootstrap_status(
                                         &peer_str,
-                                        false,
                                         if cause.is_some() {
                                             InfrastructureStatus::Failed
                                         } else {
                                             InfrastructureStatus::Configured
                                         },
-                                        None,
+                                        Some(false),
                                         cause.as_ref().map(|c| format!("Disconnected: {c}")),
                                     );
                                 }
                                 continue;
+                            }
+
+                            if let Some(post) = pending_post_dcutr_approvals.remove(&peer_id) {
+                                let msg = "Direct TCP connection closed after DCUtR hole punch before approval.".to_string();
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+                                }
+                                if let Some(tx) = post.reply {
+                                    let _ = tx.send(Err(msg));
+                                }
+                            }
+
+                            if let Some(attempt) = pending_dials.remove(&peer_id) {
+                                let msg = "Temporary signaling connection closed before a direct P2P connection could be established.".to_string();
+                                if let Ok(mut t) = telemetry.lock() {
+                                    t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+                                }
+                                let _ = attempt.reply.send(Err(msg));
                             }
 
                             // Cancel any non-terminal transfers with this peer
@@ -3297,10 +3916,24 @@ async fn run_swarm_loop(
                                     );
                                 }
                             }
+                        } else if was_relayed && pending_post_dcutr_approvals.contains_key(&peer_id) {
+                            // Ephemeral signaling link closed cleanly while direct TCP connection remained open!
+                            maybe_start_post_dcutr_approval(
+                                peer_id,
+                                &mut swarm,
+                                &telemetry,
+                                &local_peer_id,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut pending_post_dcutr_approvals,
+                                &mut pending_outbound_approvals,
+                            );
                         }
 
                         let initiator = if was_local { "local" } else { "remote" };
-                        let reason_str = if was_local {
+                        let reason_str = if was_relayed {
+                            "Temporary DCUtR signaling circuit closed cleanly.".to_string()
+                        } else if was_local {
                             "Local connection closed.".to_string()
                         } else if let Some(ref err) = cause {
                             format!("Remote peer disconnected ({err}).")
@@ -3329,13 +3962,19 @@ async fn run_swarm_loop(
                         }
 
                         if let Ok(mut t) = telemetry.lock() {
-                            t.record_connection_closed(
-                                &peer_str,
-                                &conn_str,
-                                num_established as usize,
-                                Some(reason_str.clone()),
-                                now_ms,
-                            );
+                            if !was_relayed {
+                                t.record_connection_closed(
+                                    &peer_str,
+                                    &conn_str,
+                                    num_established as usize,
+                                    Some(reason_str.clone()),
+                                    now_ms,
+                                );
+                            } else {
+                                t.open_signaling_connections =
+                                    t.open_signaling_connections.saturating_sub(1);
+                                t.unapproved_connections.remove(&conn_str);
+                            }
                             t.push_lifecycle_log(ConnectionLifecycleLog {
                                 timestamp_ms: now_ms,
                                 local_peer_id: local_peer_id.clone(),
@@ -3343,9 +3982,17 @@ async fn run_swarm_loop(
                                 connection_id: Some(conn_str),
                                 remote_address: None,
                                 discovery_generation: None,
-                                event_type: "ConnectionClosed".to_string(),
+                                event_type: if was_relayed {
+                                    "SignalingCircuitClosed".to_string()
+                                } else {
+                                    "ConnectionClosed".to_string()
+                                },
                                 connection_state: if num_established > 0 {
-                                    "Connected".to_string()
+                                    if was_relayed {
+                                        "EstablishingDirectConnection".to_string()
+                                    } else {
+                                        "Connected".to_string()
+                                    }
                                 } else {
                                     "Disconnected".to_string()
                                 },
@@ -3364,17 +4011,17 @@ async fn run_swarm_loop(
                         let msg = format_dial_error(&error, peer_id.as_ref());
                         let now_ms = current_epoch_ms();
                         if let Some(pid) = peer_id {
+                            let peer_str = pid.to_string();
                             let is_infra = telemetry
                                 .lock()
                                 .ok()
-                                .is_some_and(|t| t.is_infrastructure_peer(&pid.to_string()));
+                                .is_some_and(|t| t.is_infrastructure_peer(&peer_str));
                             if is_infra {
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.update_infrastructure_status(
-                                        &pid.to_string(),
-                                        false,
+                                    t.update_bootstrap_status(
+                                        &peer_str,
                                         InfrastructureStatus::Failed,
-                                        None,
+                                        Some(false),
                                         Some(msg),
                                     );
                                 }
@@ -3384,93 +4031,83 @@ async fn run_swarm_loop(
                             let is_identity_mismatch =
                                 matches!(error, libp2p::swarm::DialError::WrongPeerId { .. });
 
-                            if let Some(mut attempt) = pending_dials.remove(&pid) {
-                                // Ignore stale dial error if we already moved on to Phase 2 relay dial.
+                            if let Some(attempt) = pending_dials.remove(&pid) {
+                                // Ignore unrelated/stale dial errors (including DCUtR's internal retry dials).
                                 if attempt.current_dial_id != connection_id {
                                     pending_dials.insert(pid, attempt);
                                     continue;
                                 }
-                                if !is_identity_mismatch
-                                    && !attempt.using_relay
-                                    && !attempt.fallback_relayed.is_empty()
-                                {
-                                    let relay_addrs = std::mem::take(&mut attempt.fallback_relayed);
-                                    let first_relay_str = relay_addrs
-                                        .first()
-                                        .map(|a| a.to_string())
-                                        .unwrap_or_default();
-                                    if let Ok(mut t) = telemetry.lock() {
-                                        t.mark_connecting(
-                                            &pid.to_string(),
-                                            Some(first_relay_str.clone()),
-                                            now_ms,
+                                match attempt.phase {
+                                    DialPhase::DirectFirst { mut signaling_addrs, .. }
+                                        if !is_identity_mismatch && !signaling_addrs.is_empty() =>
+                                    {
+                                        let addrs = std::mem::take(&mut signaling_addrs);
+                                        start_signaling_for_dcutr(
+                                            &mut swarm,
+                                            &telemetry,
+                                            &local_peer_id,
+                                            pid,
+                                            addrs,
+                                            dcutr_punch_timeout,
+                                            "DirectFailedCoordinatingNatTraversal",
+                                            format!("Direct TCP failed ({msg}); opening ephemeral signaling circuit for DCUtR"),
+                                            &mut pending_dials,
+                                            attempt.reply,
                                         );
-                                        t.nat_traversal_summary = format!(
-                                            "Direct dial failed for {pid}; falling back to Circuit Relay v2"
-                                        );
-                                        t.push_lifecycle_log(ConnectionLifecycleLog {
-                                            timestamp_ms: now_ms,
-                                            local_peer_id: local_peer_id.clone(),
-                                            remote_peer_id: Some(pid.to_string()),
-                                            connection_id: None,
-                                            remote_address: Some(first_relay_str),
-                                            discovery_generation: None,
-                                            event_type: "DirectDialFailedFallbackRelay".to_string(),
-                                            connection_state: "Connecting".to_string(),
-                                            request_id: None,
-                                            approval_deadline_ms: None,
-                                            reason: Some(format!("Direct failed ({msg}); trying Circuit Relay v2")),
-                                            initiator: Some("local".to_string()),
-                                        });
                                     }
-
-                                    let relay_dial = DialOpts::peer_id(pid)
-                                        .addresses(relay_addrs)
-                                        .condition(PeerCondition::Always)
-                                        .allocate_new_port()
-                                        .build();
-                                    let relay_conn_id = relay_dial.connection_id();
-                                    match swarm.dial(relay_dial) {
-                                        Ok(()) => {
-                                            attempt.using_relay = true;
-                                            attempt.current_dial_id = relay_conn_id;
-                                            attempt.direct_deadline = None;
-                                            pending_dials.insert(pid, attempt);
-                                            continue;
+                                    DialPhase::SignalingForDcutr { .. } => {
+                                        close_signaling_links_for_peer(
+                                            &mut swarm,
+                                            pid,
+                                            &relayed_connections,
+                                            &raw_peer_connections,
+                                            &mut active_signaling_links,
+                                            &mut locally_closed_connections,
+                                        );
+                                        nat_punch_established_peers.remove(&pid);
+                                        let err_msg = format!(
+                                            "Could not reach peer directly and DCUtR signaling failed ({msg}); SHADOWSHARE does not fall back to relayed connections."
+                                        );
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.record_dcutr_failure(&peer_str, err_msg.clone(), now_ms);
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: None,
+                                                remote_address: None,
+                                                discovery_generation: None,
+                                                event_type: "SignalingDialFailed".to_string(),
+                                                connection_state: "DirectConnectionFailed".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some(err_msg.clone()),
+                                                initiator: Some("local".to_string()),
+                                            });
                                         }
-                                        Err(relay_err) => {
-                                            let relay_msg = format_dial_error(&relay_err, Some(&pid));
-                                            if let Ok(mut t) = telemetry.lock() {
-                                                t.record_connection_failed(
-                                                    &pid.to_string(),
-                                                    relay_msg.clone(),
-                                                    now_ms,
-                                                );
-                                            }
-                                            let _ = attempt.reply.send(Err(relay_msg));
-                                            continue;
+                                        let _ = attempt.reply.send(Err(err_msg));
+                                    }
+                                    DialPhase::DirectFirst { .. } => {
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.record_connection_failed(&peer_str, msg.clone(), now_ms);
+                                            t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                timestamp_ms: now_ms,
+                                                local_peer_id: local_peer_id.clone(),
+                                                remote_peer_id: Some(peer_str),
+                                                connection_id: None,
+                                                remote_address: None,
+                                                discovery_generation: None,
+                                                event_type: "DialFailure".to_string(),
+                                                connection_state: "DirectConnectionFailed".to_string(),
+                                                request_id: None,
+                                                approval_deadline_ms: None,
+                                                reason: Some(msg.clone()),
+                                                initiator: Some("local".to_string()),
+                                            });
                                         }
+                                        let _ = attempt.reply.send(Err(msg));
                                     }
                                 }
-
-                                if let Ok(mut t) = telemetry.lock() {
-                                    t.record_connection_failed(&pid.to_string(), msg.clone(), now_ms);
-                                    t.push_lifecycle_log(ConnectionLifecycleLog {
-                                        timestamp_ms: now_ms,
-                                        local_peer_id: local_peer_id.clone(),
-                                        remote_peer_id: Some(pid.to_string()),
-                                        connection_id: None,
-                                        remote_address: None,
-                                        discovery_generation: None,
-                                        event_type: "DialFailure".to_string(),
-                                        connection_state: "Failed".to_string(),
-                                        request_id: None,
-                                        approval_deadline_ms: None,
-                                        reason: Some(msg.clone()),
-                                        initiator: Some("local".to_string()),
-                                    });
-                                }
-                                let _ = attempt.reply.send(Err(msg));
                             }
                         }
                     }
@@ -3480,7 +4117,44 @@ async fn run_swarm_loop(
                             connection_id,
                             message,
                         },
-                    )) => match message {
+                    )) => {
+                        if relayed_connections.contains(&connection_id) {
+                            let peer_str = peer.to_string();
+                            let conn_str = connection_id.to_string();
+                            if let request_response::Message::Request { channel, .. } = message {
+                                let _ = swarm.behaviour_mut().approval.send_response(
+                                    channel,
+                                    ApprovalResponse::Rejected {
+                                        reason: "Security violation: approval requests are forbidden over signaling circuits."
+                                            .to_string(),
+                                    },
+                                );
+                            }
+                            locally_closed_connections.insert(connection_id);
+                            let _ = swarm.close_connection(connection_id);
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: current_epoch_ms(),
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str),
+                                    remote_address: None,
+                                    discovery_generation: None,
+                                    event_type: "BlockedApprovalOnSignalingCircuit".to_string(),
+                                    connection_state: "Blocked".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(
+                                        "Rejected and closed approval protocol frame arriving on ephemeral DCUtR signaling circuit"
+                                            .to_string(),
+                                    ),
+                                    initiator: Some("remote".to_string()),
+                                });
+                            }
+                            continue;
+                        }
+
+                        match message {
                         request_response::Message::Request { channel, .. } => {
                             let peer_str = peer.to_string();
                             let conn_str = connection_id.to_string();
@@ -3520,7 +4194,19 @@ async fn run_swarm_loop(
                                         .get(&conn_str)
                                         .map(|(_, addr)| addr.clone())
                                 })
-                                .unwrap_or_else(|| "Unknown LAN address".to_string());
+                                .unwrap_or_else(|| "Unknown direct address".to_string());
+
+                            if remote_address.contains("/p2p-circuit") {
+                                let _ = swarm.behaviour_mut().approval.send_response(
+                                    channel,
+                                    ApprovalResponse::Rejected {
+                                        reason: "Relayed connections cannot be approved.".to_string(),
+                                    },
+                                );
+                                locally_closed_connections.insert(connection_id);
+                                let _ = swarm.close_connection(connection_id);
+                                continue;
+                            }
 
                             let req_id = format!("req-{next_request_seq}");
                             next_request_seq += 1;
@@ -3550,7 +4236,7 @@ async fn run_swarm_loop(
                                     remote_address: None,
                                     discovery_generation: None,
                                     event_type: "ApprovalRequestReceived".to_string(),
-                                    connection_state: "PendingApproval".to_string(),
+                                    connection_state: "WaitingForPeerApproval".to_string(),
                                     request_id: Some(req_id.clone()),
                                     approval_deadline_ms: Some(expires_at_ms),
                                     reason: None,
@@ -3580,42 +4266,68 @@ async fn run_swarm_loop(
                                 let now_ms = current_epoch_ms();
                                 match response {
                                     ApprovalResponse::Accepted => {
+                                        close_signaling_links_for_peer(
+                                            &mut swarm,
+                                            pending.peer_id,
+                                            &relayed_connections,
+                                            &raw_peer_connections,
+                                            &mut active_signaling_links,
+                                            &mut locally_closed_connections,
+                                        );
+                                        if relayed_connections.contains(&pending.connection_id)
+                                            || pending.remote_address.contains("/p2p-circuit")
+                                        {
+                                            let err = "Security rule enforced: refused non-direct connection acceptance.".to_string();
+                                            locally_closed_connections.insert(pending.connection_id);
+                                            let _ = swarm.close_connection(pending.connection_id);
+                                            let _ = pending.reply.send(Err(err));
+                                            continue;
+                                        }
                                         swarm.behaviour_mut().keepalive.set_approved(pending.peer_id, true);
                                         swarm.behaviour_mut().file_stream.set_peer_approved(pending.peer_id, true);
-                                        let pending_upgrade = pending_dcutr_upgrades.remove(&pending.peer_id);
+                                        let via_nat_punch = nat_punch_established_peers.contains(&pending.peer_id);
+                                        let diag = if via_nat_punch {
+                                            Some("Direct P2P TCP verified after DCUtR hole punch; temporary signaling circuit closed.".to_string())
+                                        } else {
+                                            None
+                                        };
+                                        let mut record_err = None;
                                         if let Ok(mut t) = telemetry.lock() {
-                                            t.record_approved_connection(
+                                            if let Err(err) = t.record_approved_direct_connection(
                                                 &peer_str,
                                                 &conn_str,
                                                 pending.remote_address,
+                                                false,
+                                                via_nat_punch,
+                                                diag,
                                                 now_ms,
-                                            );
-                                            if let Some((up_conn_id, up_addr)) = pending_upgrade {
-                                                t.record_dcutr_upgrade(
-                                                    &peer_str,
-                                                    &up_conn_id.to_string(),
-                                                    up_addr,
-                                                    now_ms,
-                                                );
+                                            ) {
+                                                record_err = Some(err);
+                                            } else {
+                                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                                    timestamp_ms: now_ms,
+                                                    local_peer_id: local_peer_id.clone(),
+                                                    remote_peer_id: Some(peer_str),
+                                                    connection_id: Some(conn_str),
+                                                    remote_address: None,
+                                                    discovery_generation: None,
+                                                    event_type: "ApprovalResponseReceived".to_string(),
+                                                    connection_state: "ConnectedDirectly".to_string(),
+                                                    request_id: None,
+                                                    approval_deadline_ms: None,
+                                                    reason: Some("Accepted by remote peer over direct TCP".to_string()),
+                                                    initiator: Some("remote".to_string()),
+                                                });
                                             }
-                                            t.push_lifecycle_log(ConnectionLifecycleLog {
-                                                timestamp_ms: now_ms,
-                                                local_peer_id: local_peer_id.clone(),
-                                                remote_peer_id: Some(peer_str),
-                                                connection_id: Some(conn_str),
-                                                remote_address: None,
-                                                discovery_generation: None,
-                                                event_type: "ApprovalResponseReceived".to_string(),
-                                                connection_state: "Connected".to_string(),
-                                                request_id: None,
-                                                approval_deadline_ms: None,
-                                                reason: Some("Accepted by remote peer".to_string()),
-                                                initiator: Some("remote".to_string()),
-                                            });
                                         }
-                                        let _ = pending.reply.send(Ok(()));
+                                        if let Some(err) = record_err {
+                                            let _ = pending.reply.send(Err(err));
+                                        } else {
+                                            let _ = pending.reply.send(Ok(()));
+                                        }
                                     }
                                     ApprovalResponse::Rejected { reason } => {
+                                        nat_punch_established_peers.remove(&pending.peer_id);
                                         if let Ok(mut t) = telemetry.lock() {
                                             t.record_connection_rejected(
                                                 &peer_str,
@@ -3628,6 +4340,7 @@ async fn run_swarm_loop(
                                         let _ = pending.reply.send(Err(reason));
                                     }
                                     ApprovalResponse::TimedOut => {
+                                        nat_punch_established_peers.remove(&pending.peer_id);
                                         let msg = "Approval request expired on remote peer.".to_string();
                                         if let Ok(mut t) = telemetry.lock() {
                                             t.record_connection_failed(&peer_str, msg.clone(), now_ms);
@@ -3639,13 +4352,15 @@ async fn run_swarm_loop(
                                 }
                             }
                         }
-                    },
+                    }
+                    }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(
                         request_response::Event::OutboundFailure {
                             request_id, error, ..
                         },
                     )) => {
                         if let Some(pending) = pending_outbound_approvals.remove(&request_id) {
+                            nat_punch_established_peers.remove(&pending.peer_id);
                             let msg = format!("Approval response timed out or failed: {error}");
                             if let Ok(mut t) = telemetry.lock() {
                                 t.record_connection_failed(
@@ -3660,8 +4375,51 @@ async fn run_swarm_loop(
                         }
                     }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(
-                        request_response::Event::Message { peer, message, .. },
-                    )) => match message {
+                        request_response::Event::Message {
+                            peer,
+                            connection_id,
+                            message,
+                        },
+                    )) => {
+                        if relayed_connections.contains(&connection_id) {
+                            let peer_str = peer.to_string();
+                            let conn_str = connection_id.to_string();
+                            if let request_response::Message::Request { channel, .. } = message {
+                                let _ = swarm.behaviour_mut().peer_control.send_response(
+                                    channel,
+                                    PeerControlAck {
+                                        ok: false,
+                                        reason: Some(
+                                            "Security violation: peer_control is forbidden over signaling circuits."
+                                                .to_string(),
+                                        ),
+                                    },
+                                );
+                            }
+                            locally_closed_connections.insert(connection_id);
+                            let _ = swarm.close_connection(connection_id);
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: current_epoch_ms(),
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str),
+                                    remote_address: None,
+                                    discovery_generation: None,
+                                    event_type: "BlockedPeerControlOnSignalingCircuit".to_string(),
+                                    connection_state: "Blocked".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(
+                                        "Rejected peer_control protocol message arriving over ephemeral DCUtR signaling circuit"
+                                            .to_string(),
+                                    ),
+                                    initiator: Some("remote".to_string()),
+                                });
+                            }
+                            continue;
+                        }
+                        match message {
                         request_response::Message::Request {
                             request,
                             channel,
@@ -3837,7 +4595,29 @@ async fn run_swarm_loop(
                                     );
 
                                     if let Some(tid) = open_stream_for {
-                                        swarm.behaviour_mut().file_stream.open_stream(peer, tid);
+                                        if find_open_direct_connection(
+                                            &peer,
+                                            &relayed_connections,
+                                            &raw_peer_connections,
+                                        )
+                                        .is_some()
+                                            && !peer_has_open_signaling(
+                                                &peer,
+                                                &relayed_connections,
+                                                &raw_peer_connections,
+                                            )
+                                        {
+                                            swarm.behaviour_mut().file_stream.open_stream(peer, tid);
+                                        } else if let Ok(mut tr) = transfers.lock() {
+                                            tr.set_terminal_status(
+                                                &tid,
+                                                TransferStatus::Failed,
+                                                VerificationStatus::NotApplicable,
+                                                None,
+                                                None,
+                                                Some("File stream refused: no direct P2P TCP connection verified.".to_string()),
+                                            );
+                                        }
                                     }
                                 }
                                 PeerControlMessage::TransferCancel { transfer_id, reason } => {
@@ -3889,7 +4669,8 @@ async fn run_swarm_loop(
                                 }
                             }
                         }
-                    },
+                    }
+                    }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(
                         request_response::Event::OutboundFailure {
                             request_id, error, ..
@@ -4148,10 +4929,30 @@ async fn run_swarm_loop(
                                     &keypair,
                                     &local_peer_id,
                                     &telemetry,
-                                    &reserved_relay_circuits,
+                                    &signaling_circuits,
                                 );
                             }
                         }
+
+                        // Auto-detect optional ephemeral DCUtR signaling support on configured bootstrap peers.
+                        let supports_signaling_hop = info
+                            .protocols
+                            .iter()
+                            .any(|p| p == &StreamProtocol::new("/libp2p/circuit/relay/0.2.0/hop"));
+                        if internet_enabled && supports_signaling_hop {
+                            if let Some((_, boot_addr)) =
+                                bootstrap_peers.iter().find(|(pid, _)| pid == &peer_id)
+                            {
+                                if !signaling_listeners.contains_key(&peer_id) {
+                                    let circuit_addr = ensure_peer_p2p_suffix(boot_addr, peer_id)
+                                        .with(Protocol::P2pCircuit);
+                                    if let Ok(lid) = swarm.listen_on(circuit_addr) {
+                                        signaling_listeners.insert(peer_id, lid);
+                                    }
+                                }
+                            }
+                        }
+
                         if info
                             .protocols
                             .iter()
@@ -4173,11 +4974,11 @@ async fn run_swarm_loop(
                         let now_ms = current_epoch_ms();
                         match relay_ev {
                             relay::client::Event::ReservationReqAccepted { relay_peer_id, .. } => {
-                                let circ = reserved_relay_circuits
+                                let circ = signaling_circuits
                                     .get(&relay_peer_id)
                                     .cloned()
                                     .or_else(|| {
-                                        relay_peers
+                                        bootstrap_peers
                                             .iter()
                                             .find(|(pid, _)| pid == &relay_peer_id)
                                             .map(|(pid, base)| {
@@ -4187,46 +4988,29 @@ async fn run_swarm_loop(
                                             })
                                     });
                                 if let Some(circ_addr) = circ {
-                                    reserved_relay_circuits.insert(relay_peer_id, circ_addr.clone());
-                                    if let Some((_, relay_base)) = relay_peers
-                                        .iter()
-                                        .chain(bootstrap_peers.iter())
-                                        .find(|(pid, _)| pid == &relay_peer_id)
-                                    {
-                                        let base = strip_trailing_p2p(relay_base);
-                                        swarm
-                                            .behaviour_mut()
-                                            .kad
-                                            .add_address(&relay_peer_id, base.clone());
-                                        swarm
-                                            .behaviour_mut()
-                                            .autonat
-                                            .add_server(relay_peer_id, Some(base));
-                                        let _ = swarm.behaviour_mut().kad.bootstrap();
-                                    }
+                                    signaling_circuits.insert(relay_peer_id, circ_addr);
                                     if let Ok(mut t) = telemetry.lock() {
-                                        t.update_infrastructure_status(
+                                        t.update_bootstrap_status(
                                             &relay_peer_id.to_string(),
-                                            true,
-                                            InfrastructureStatus::Reserved,
-                                            Some(circ_addr.to_string()),
+                                            InfrastructureStatus::Connected,
+                                            Some(true),
                                             None,
                                         );
                                         t.nat_traversal_summary = format!(
-                                            "Relay reservation active via {relay_peer_id}"
+                                            "DCUtR signaling rendezvous ready via bootstrap helper {relay_peer_id} (direct-only mode)"
                                         );
                                         t.push_lifecycle_log(ConnectionLifecycleLog {
                                             timestamp_ms: now_ms,
                                             local_peer_id: local_peer_id.clone(),
                                             remote_peer_id: Some(relay_peer_id.to_string()),
                                             connection_id: None,
-                                            remote_address: Some(circ_addr.to_string()),
+                                            remote_address: None,
                                             discovery_generation: None,
-                                            event_type: "RelayReservationAccepted".to_string(),
-                                            connection_state: "Reserved".to_string(),
+                                            event_type: "SignalingRendezvousReady".to_string(),
+                                            connection_state: "DiscoveringPeer".to_string(),
                                             request_id: None,
                                             approval_deadline_ms: None,
-                                            reason: Some("Circuit Relay v2 reservation active".to_string()),
+                                            reason: Some("Bootstrap helper registered for ephemeral DCUtR NAT traversal signaling".to_string()),
                                             initiator: Some("remote".to_string()),
                                         });
                                     }
@@ -4236,7 +5020,7 @@ async fn run_swarm_loop(
                                             &keypair,
                                             &local_peer_id,
                                             &telemetry,
-                                            &reserved_relay_circuits,
+                                            &signaling_circuits,
                                         );
                                     }
                                 }
@@ -4255,11 +5039,11 @@ async fn run_swarm_loop(
                                         connection_id: None,
                                         remote_address: None,
                                         discovery_generation: None,
-                                        event_type: "RelayCircuitEstablished".to_string(),
-                                        connection_state: "Relayed".to_string(),
+                                        event_type: "SignalingCircuitOpened".to_string(),
+                                        connection_state: "CoordinatingNatTraversal".to_string(),
                                         request_id: None,
                                         approval_deadline_ms: None,
-                                        reason: Some("Noise end-to-end session routed over Circuit Relay v2".to_string()),
+                                        reason: Some("Temporary Circuit Relay v2 signaling link opened strictly for DCUtR hole punching".to_string()),
                                         initiator: Some("system".to_string()),
                                     });
                                 }
@@ -4290,10 +5074,10 @@ async fn run_swarm_loop(
                                         Some(format!("Public reachability confirmed at {a}"))
                                     }
                                     autonat::NatStatus::Private => Some(
-                                        "Private / behind NAT — outbound direct dials supported; inbound peers use DCUtR or Circuit Relay v2.".to_string(),
+                                        "Behind NAT — outbound direct TCP dials supported; inbound peers coordinate DCUtR NAT hole punching.".to_string(),
                                     ),
                                     autonat::NatStatus::Unknown => {
-                                        Some("AutoNAT probing reachability...".to_string())
+                                        Some("AutoNAT probing direct reachability...".to_string())
                                     }
                                 };
                                 if let Ok(mut t) = telemetry.lock() {
@@ -4302,6 +5086,9 @@ async fn run_swarm_loop(
                                             t.reachability = super::state::InternetReachability::Public;
                                             t.reachability_confidence = confidence;
                                             t.autonat_diagnostics = diag.clone();
+                                            if t.internet_enabled {
+                                                t.internet_stage = DirectConnectionStage::DiscoveringPeer;
+                                            }
                                             let clean = strip_trailing_p2p(addr).to_string();
                                             if !t.public_addresses.contains(&clean) {
                                                 t.public_addresses.push(clean);
@@ -4324,7 +5111,7 @@ async fn run_swarm_loop(
                                         &keypair,
                                         &local_peer_id,
                                         &telemetry,
-                                        &reserved_relay_circuits,
+                                        &signaling_circuits,
                                     );
                                 }
                             }
@@ -4335,7 +5122,7 @@ async fn run_swarm_loop(
                                 if let Ok(mut t) = telemetry.lock() {
                                     if t.autonat_diagnostics.is_none() {
                                         t.autonat_diagnostics = Some(format!(
-                                            "AutoNAT probe inconclusive ({error:?}); relay fallback ready."
+                                            "AutoNAT probe inconclusive ({error:?}); direct dials & DCUtR NAT hole punching available."
                                         ));
                                     }
                                 }
@@ -4351,40 +5138,164 @@ async fn run_swarm_loop(
                         let now_ms = current_epoch_ms();
                         match result {
                             Ok(conn_id) => {
+                                if relayed_connections.contains(&conn_id) {
+                                    // Defense-in-depth: never accept a relayed connection as a DCUtR direct result.
+                                    close_signaling_links_for_peer(
+                                        &mut swarm,
+                                        remote_peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut active_signaling_links,
+                                        &mut locally_closed_connections,
+                                    );
+                                    if let Some(attempt) = pending_dials.remove(&remote_peer_id) {
+                                        let err = "DCUtR reported a non-direct connection; direct P2P required.".to_string();
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.record_dcutr_failure(&peer_str, err.clone(), now_ms);
+                                        }
+                                        let _ = attempt.reply.send(Err(err));
+                                    }
+                                    continue;
+                                }
+
+                                nat_punch_established_peers.insert(remote_peer_id);
+                                close_signaling_links_for_peer(
+                                    &mut swarm,
+                                    remote_peer_id,
+                                    &relayed_connections,
+                                    &raw_peer_connections,
+                                    &mut active_signaling_links,
+                                    &mut locally_closed_connections,
+                                );
+
                                 let conn_str = conn_id.to_string();
-                                let upgraded_addr = telemetry.lock().ok().and_then(|t| {
-                                    t.active_connections
-                                        .get(&peer_str)
-                                        .and_then(|c| c.connection_addresses.get(&conn_str).cloned())
-                                        .or_else(|| {
-                                            t.unapproved_connections
-                                                .get(&conn_str)
-                                                .map(|(_, a)| a.clone())
-                                        })
-                                });
-                                let already_approved = telemetry
-                                    .lock()
-                                    .ok()
-                                    .is_some_and(|t| t.active_connections.contains_key(&peer_str));
-                                if already_approved {
-                                    swarm.behaviour_mut().keepalive.set_approved(remote_peer_id, true);
-                                    swarm.behaviour_mut().file_stream.set_peer_approved(remote_peer_id, true);
+                                let direct_addr = find_open_direct_connection(
+                                    &remote_peer_id,
+                                    &relayed_connections,
+                                    &raw_peer_connections,
+                                )
+                                .map(|(_, a)| a)
+                                .unwrap_or_else(|| "Verified Direct TCP".to_string());
+
+                                if let Some(attempt) = pending_dials.remove(&remote_peer_id) {
                                     if let Ok(mut t) = telemetry.lock() {
-                                        t.record_dcutr_upgrade(
+                                        t.mark_establishing_direct_after_dcutr(
                                             &peer_str,
-                                            &conn_str,
-                                            upgraded_addr,
+                                            Some(direct_addr.clone()),
                                             now_ms,
                                         );
                                     }
-                                } else {
-                                    pending_dcutr_upgrades
-                                        .insert(remote_peer_id, (conn_id, upgraded_addr));
+                                    pending_post_dcutr_approvals.insert(
+                                        remote_peer_id,
+                                        PendingPostDcutrApproval {
+                                            direct_conn_id: conn_id,
+                                            direct_addr,
+                                            started_at: Instant::now(),
+                                            reply: Some(attempt.reply),
+                                        },
+                                    );
+                                    maybe_start_post_dcutr_approval(
+                                        remote_peer_id,
+                                        &mut swarm,
+                                        &telemetry,
+                                        &local_peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut pending_post_dcutr_approvals,
+                                        &mut pending_outbound_approvals,
+                                    );
+                                } else if pending_post_dcutr_approvals.contains_key(&remote_peer_id) {
+                                    maybe_start_post_dcutr_approval(
+                                        remote_peer_id,
+                                        &mut swarm,
+                                        &telemetry,
+                                        &local_peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut pending_post_dcutr_approvals,
+                                        &mut pending_outbound_approvals,
+                                    );
+                                } else if let Ok(mut t) = telemetry.lock() {
+                                    if t.active_connections.contains_key(&peer_str) {
+                                        let _ = t.record_approved_direct_connection(
+                                            &peer_str,
+                                            &conn_str,
+                                            direct_addr,
+                                            false,
+                                            true,
+                                            Some("Direct P2P established via DCUtR NAT hole punch.".to_string()),
+                                            now_ms,
+                                        );
+                                    } else {
+                                        t.mark_establishing_direct_after_dcutr(
+                                            &peer_str,
+                                            Some(direct_addr),
+                                            now_ms,
+                                        );
+                                    }
                                 }
                             }
                             Err(err) => {
+                                let has_direct = find_open_direct_connection(
+                                    &remote_peer_id,
+                                    &relayed_connections,
+                                    &raw_peer_connections,
+                                )
+                                .is_some();
+                                let already_has_session = has_direct
+                                    || pending_post_dcutr_approvals.contains_key(&remote_peer_id)
+                                    || pending_outbound_approvals.values().any(|p| p.peer_id == remote_peer_id)
+                                    || telemetry
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|t| t.active_connections.contains_key(&peer_str));
+
+                                if already_has_session {
+                                    close_signaling_links_for_peer(
+                                        &mut swarm,
+                                        remote_peer_id,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                        &mut active_signaling_links,
+                                        &mut locally_closed_connections,
+                                    );
+                                    continue;
+                                }
+
+                                close_signaling_links_for_peer(
+                                    &mut swarm,
+                                    remote_peer_id,
+                                    &relayed_connections,
+                                    &raw_peer_connections,
+                                    &mut active_signaling_links,
+                                    &mut locally_closed_connections,
+                                );
+                                nat_punch_established_peers.remove(&remote_peer_id);
+                                swarm.behaviour_mut().keepalive.set_approved(remote_peer_id, false);
+                                swarm.behaviour_mut().file_stream.set_peer_approved(remote_peer_id, false);
+
+                                let fail_msg = format!(
+                                    "Direct TCP hole punching failed ({err}); temporary signaling circuit closed and no relayed fallback will be used."
+                                );
                                 if let Ok(mut t) = telemetry.lock() {
-                                    t.record_dcutr_failure(&peer_str, err.to_string());
+                                    t.record_dcutr_failure(&peer_str, fail_msg.clone(), now_ms);
+                                    t.push_lifecycle_log(ConnectionLifecycleLog {
+                                        timestamp_ms: now_ms,
+                                        local_peer_id: local_peer_id.clone(),
+                                        remote_peer_id: Some(peer_str),
+                                        connection_id: None,
+                                        remote_address: None,
+                                        discovery_generation: None,
+                                        event_type: "DcutrFailedSignalingClosed".to_string(),
+                                        connection_state: "DirectConnectionFailed".to_string(),
+                                        request_id: None,
+                                        approval_deadline_ms: None,
+                                        reason: Some(fail_msg.clone()),
+                                        initiator: Some("system".to_string()),
+                                    });
+                                }
+                                if let Some(attempt) = pending_dials.remove(&remote_peer_id) {
+                                    let _ = attempt.reply.send(Err(fail_msg));
                                 }
                             }
                         }
@@ -4406,7 +5317,7 @@ async fn run_swarm_loop(
                                     &keypair,
                                     &local_peer_id,
                                     &telemetry,
-                                    &reserved_relay_circuits,
+                                    &signaling_circuits,
                                 );
                             }
                         }
@@ -4430,12 +5341,12 @@ async fn run_swarm_loop(
                                 .or_else(|| peer_id_from_kad_key(&record.key));
 
                             if let Some(verified_peer) = expected_peer {
-                                if let Ok((verified_addrs, _expires_at_ms)) = verify_peer_presence(
+                                if let Ok(verified) = verify_peer_presence(
                                     &verified_peer,
                                     &record.value,
                                     current_epoch_ms(),
                                 ) {
-                                    for addr in &verified_addrs {
+                                    for addr in &verified.direct_addrs {
                                         if !is_relayed_multiaddr(addr)
                                             && (is_public_multiaddr(addr) || !autonat_only_global_ips)
                                         {
@@ -4451,7 +5362,8 @@ async fn run_swarm_loop(
                                         .map(|mut t| {
                                             t.record_internet_discovered_peer(
                                                 verified_peer,
-                                                verified_addrs,
+                                                verified.direct_addrs,
+                                                verified.signaling_addrs,
                                                 PeerDiscoverySource::InternetDht,
                                                 Some(&local_peer_id),
                                                 Instant::now(),
@@ -5416,12 +6328,18 @@ mod tests {
     }
 
     async fn spawn_test_infra_server() -> (PeerId, Multiaddr, oneshot::Sender<()>, JoinHandle<()>) {
+        spawn_test_infra_server_with_options(false).await
+    }
+
+    async fn spawn_test_infra_server_with_options(
+        probe_loopback_autonat: bool,
+    ) -> (PeerId, Multiaddr, oneshot::Sender<()>, JoinHandle<()>) {
         let key = Keypair::generate_ed25519();
         let pid = key.public().to_peer_id();
 
         let mut relay_cfg = relay::Config::default();
-        relay_cfg.max_circuit_bytes = 16 * 1024 * 1024;
-        relay_cfg.max_circuit_duration = Duration::from_secs(600);
+        relay_cfg.max_circuit_bytes = 32 * 1024;
+        relay_cfg.max_circuit_duration = Duration::from_secs(20);
 
         let mut kad_cfg = kad::Config::new(StreamProtocol::new(SHADOWSHARE_KAD_PROTOCOL));
         kad_cfg.set_record_ttl(Some(Duration::from_secs(INTERNET_PRESENCE_TTL_SECS)));
@@ -5431,7 +6349,7 @@ mod tests {
         let autonat = autonat::Behaviour::new(
             pid,
             autonat::Config {
-                only_global_ips: false,
+                only_global_ips: !probe_loopback_autonat,
                 ..Default::default()
             },
         );
@@ -5508,20 +6426,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage26_infra_isolation_dht_lookup_relay_fallback_approval_and_file_transfer() {
+    async fn stage26_dcutr_signaling_upgrades_to_direct_closes_circuit_and_transfers_file() {
         use sha2::{Digest, Sha256};
 
         let test_dir =
-            std::env::temp_dir().join(format!("shadowshare-s26-relay-tx-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shadowshare-s26-dcutr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_dir);
         let src_dir = test_dir.join("sender");
         let dst_dir = test_dir.join("receiver");
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::create_dir_all(&dst_dir).unwrap();
 
-        let (relay_pid, relay_addr, relay_stop, relay_handle) = spawn_test_infra_server().await;
-        let relay_pid_str = relay_pid.to_string();
-        let relay_addr_str = relay_addr.to_string();
+        let (boot_pid, boot_addr, boot_stop, boot_handle) = spawn_test_infra_server().await;
+        let boot_pid_str = boot_pid.to_string();
+        let boot_addr_str = boot_addr.to_string();
 
         let (id_a, _peer_a_str) = create_test_identity();
         let (id_b, peer_b_str) = create_test_identity();
@@ -5542,17 +6460,11 @@ mod tests {
         );
 
         node_a
-            .configure_internet_infrastructure(
-                vec![relay_addr_str.clone()],
-                vec![relay_addr_str.clone()],
-            )
+            .configure_bootstrap_peers(vec![boot_addr_str.clone()])
             .await
             .unwrap();
         node_b
-            .configure_internet_infrastructure(
-                vec![relay_addr_str.clone()],
-                vec![relay_addr_str.clone()],
-            )
+            .configure_bootstrap_peers(vec![boot_addr_str.clone()])
             .await
             .unwrap();
 
@@ -5560,23 +6472,23 @@ mod tests {
         node_b.enable_internet_connectivity(&id_b).await.unwrap();
         node_a.enable_internet_connectivity(&id_a).await.unwrap();
 
-        // Wait for both A and B to reserve a circuit on Relay R
-        let mut b_reserved = false;
-        let mut a_reserved = false;
+        // Wait for both A and B to connect to Bootstrap helper & detect DCUtR signaling support
+        let mut b_ready = false;
+        let mut a_ready = false;
         for _ in 0..80 {
             let sb = node_b.status().await;
             let sa = node_a.status().await;
-            b_reserved = sb
+            b_ready = sb
                 .internet_status
-                .relay_peers
+                .bootstrap_peers
                 .iter()
-                .any(|r| r.status == InfrastructureStatus::Reserved);
-            a_reserved = sa
+                .any(|b| b.signaling_ready && b.status == InfrastructureStatus::Connected);
+            a_ready = sa
                 .internet_status
-                .relay_peers
+                .bootstrap_peers
                 .iter()
-                .any(|r| r.status == InfrastructureStatus::Reserved);
-            if a_reserved && b_reserved {
+                .any(|b| b.signaling_ready && b.status == InfrastructureStatus::Connected);
+            if a_ready && b_ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5584,28 +6496,35 @@ mod tests {
         let sb_diag = node_b.status().await;
         let sa_diag = node_a.status().await;
         assert!(
-            b_reserved,
-            "Node B should reserve a circuit on Relay R. last_error={:?}, internet={:?}",
+            b_ready,
+            "Node B should register DCUtR signaling readiness via Bootstrap R. last_error={:?}, internet={:?}",
             sb_diag.last_error, sb_diag.internet_status
         );
         assert!(
-            a_reserved,
-            "Node A should reserve a circuit on Relay R. last_error={:?}, internet={:?}",
+            a_ready,
+            "Node A should register DCUtR signaling readiness via Bootstrap R. last_error={:?}, internet={:?}",
             sa_diag.last_error, sa_diag.internet_status
         );
 
-        // Verify infrastructure isolation: Relay R must NEVER appear as a discovered peer, pending approval, or connected user peer
+        // Verify infrastructure isolation and zero `/p2p-circuit` exposure in shareable addresses
         let sa_check = node_a.status().await;
         assert_eq!(sa_check.discovery_state, DiscoveryState::Inactive);
         assert!(sa_check.pending_connection_requests.is_empty());
         assert_eq!(sa_check.connected_peers, 0);
         assert!(
+            sa_check
+                .internet_status
+                .shareable_peer_addresses
+                .iter()
+                .all(|a| !a.contains("/p2p-circuit"))
+        );
+        assert!(
             !sa_check
                 .discovered_peers
                 .iter()
-                .any(|p| p.peer_id == relay_pid_str)
+                .any(|p| p.peer_id == boot_pid_str)
         );
-        assert!(node_a.connect_to_peer(&relay_pid_str).await.is_err());
+        assert!(node_a.connect_to_peer(&boot_pid_str).await.is_err());
 
         // Node A discovers Node B ONLY via signed Kademlia DHT Peer ID lookup
         let mut dht_ok = false;
@@ -5632,10 +6551,16 @@ mod tests {
             discovered_b.discovery_source,
             PeerDiscoverySource::InternetDht
         );
-        assert!(discovered_b.has_relayed_address);
+        assert!(
+            discovered_b.addresses.is_empty(),
+            "Relayed /p2p-circuit signaling hints must never be exposed in peer addresses"
+        );
+        assert!(discovered_b.nat_signaling_available);
 
-        // Inject an unreachable closed localhost port alongside the relayed circuit so direct attempt
-        // runs first, fails cleanly, and falls back to Circuit Relay v2.
+        // Provide Node A's listener port strictly to its local DCUtR candidates (never in Node B's
+        // discovered addresses), and inject a closed port for DirectFirst -> Step 4 DCUtR transition.
+        node_a.inject_dcutr_listen_port_for_test().await;
+
         let closed_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed_sock.local_addr().unwrap().port();
         drop(closed_sock);
@@ -5654,39 +6579,75 @@ mod tests {
             tokio::spawn(async move { na.connect_to_peer(&pb).await })
         };
 
-        // Stage 2.4 Approval modal must STILL trigger over relayed links!
+        // Stage 2.4 Approval modal must ONLY appear AFTER DCUtR creates direct TCP and signaling closes!
         let req_id = wait_for_pending_request(&node_b).await;
+        let sb_pending = node_b.status().await;
+        let pending_req = sb_pending
+            .pending_connection_requests
+            .iter()
+            .find(|r| r.request_id == req_id)
+            .unwrap();
+        assert!(
+            !pending_req.remote_address.contains("/p2p-circuit"),
+            "Stage 2.4 approval request must travel ONLY over verified direct TCP, got {}",
+            pending_req.remote_address
+        );
+
         node_b.accept_connection_request(&req_id).await.unwrap();
         dial_task.await.unwrap().unwrap();
 
         let sa_conn = node_a.status().await;
+        let sb_conn = node_b.status().await;
         assert_eq!(sa_conn.connected_peers, 1);
+        assert_eq!(sb_conn.connected_peers, 1);
+        assert_eq!(
+            sa_conn.connected_peer_details[0].stage,
+            DirectConnectionStage::ConnectedDirectly
+        );
+        assert!(sa_conn.connected_peer_details[0].established_via_nat_punch);
         assert!(
-            matches!(
-                sa_conn.connected_peer_details[0].route_type,
-                super::super::state::ConnectionRouteType::Relayed
-                    | super::super::state::ConnectionRouteType::UpgradedDirect
-            ),
-            "Expected Relayed or DCUtR-UpgradedDirect route, got {:?}",
-            sa_conn.connected_peer_details[0].route_type
+            !sa_conn.connected_peer_details[0]
+                .address
+                .contains("/p2p-circuit")
+        );
+        assert!(
+            !sb_conn.connected_peer_details[0]
+                .address
+                .contains("/p2p-circuit")
+        );
+        assert_eq!(node_a.open_signaling_links_count_for_test().await, 0);
+        assert_eq!(node_b.open_signaling_links_count_for_test().await, 0);
+        assert!(
+            sa_conn
+                .recent_lifecycle_events
+                .iter()
+                .any(|e| e.event_type == "DirectFailedCoordinatingNatTraversal"),
+            "Should log direct-first dial failure transitioning to ephemeral DCUtR signaling"
         );
         assert!(
             sa_conn
                 .recent_lifecycle_events
                 .iter()
-                .any(|e| e.event_type == "RelayCircuitEstablished"),
-            "Should log RelayCircuitEstablished when Circuit Relay v2 carries the fallback connection"
+                .any(|e| e.event_type == "SignalingCircuitOpened"),
+            "Should log ephemeral Circuit Relay v2 signaling link for DCUtR coordination"
         );
         assert!(
             sa_conn
                 .recent_lifecycle_events
                 .iter()
-                .any(|e| e.event_type == "DirectDialFailedFallbackRelay"),
-            "Should log direct-first dial failure before falling back to Circuit Relay v2"
+                .any(|e| e.event_type == "SignalingCircuitClosed"),
+            "Should close temporary signaling circuit after direct hole punch succeeds"
+        );
+        assert!(
+            sa_conn
+                .recent_lifecycle_events
+                .iter()
+                .any(|e| e.event_type == "DirectApprovalRequestedAfterNatPunch"),
+            "Should request Stage 2.4 approval strictly over the punched direct connection"
         );
 
-        // Transfer > 200 KB file over Circuit Relay v2 and verify Stage 2.5 SHA-256 verification
-        let source_path = src_dir.join("internet_relay_sample.bin");
+        // Transfer > 200 KB file (> 32 KiB signaling cap!) — proves 100% direct TCP transfer!
+        let source_path = src_dir.join("internet_direct_punch_sample.bin");
         let payload: Vec<u8> = (0..(210 * 1024))
             .map(|i| ((i * 31 + 17) % 251) as u8)
             .collect();
@@ -5718,7 +6679,7 @@ mod tests {
         }
         assert!(
             receiver_saw_offer,
-            "Node B should receive transfer offer over relay"
+            "Node B should receive transfer offer over direct connection"
         );
 
         node_b.accept_file_transfer(&transfer_id).await.unwrap();
@@ -5736,7 +6697,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let rec = recv_completed.expect("Relayed file transfer should complete");
+        let rec = recv_completed.expect("Direct DCUtR-punched file transfer should complete");
         assert_eq!(rec.status, TransferStatus::Completed);
         assert_eq!(rec.verification_status, VerificationStatus::Verified);
         assert_eq!(rec.sha256.as_deref(), Some(expected_hash.as_str()));
@@ -5745,21 +6706,141 @@ mod tests {
 
         node_a.stop().await;
         node_b.stop().await;
-        let _ = relay_stop.send(());
-        let _ = relay_handle.await;
+        let _ = boot_stop.send(());
+        let _ = boot_handle.await;
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[tokio::test]
-    async fn stage26_autonat_public_reachability_and_direct_route_classification() {
+    async fn stage26_failed_hole_punch_closes_signaling_circuit_and_never_falls_back_to_relay() {
+        let test_dir =
+            std::env::temp_dir().join(format!("shadowshare-s26-dcutr-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let (_boot_pid, boot_addr, boot_stop, boot_handle) = spawn_test_infra_server().await;
+        let boot_addr_str = boot_addr.to_string();
+
+        let (id_a, _) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        let node_a = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            test_dir.join("a"),
+            true,
+            Duration::from_millis(150),
+        );
+        node_a
+            .set_dcutr_punch_timeout_for_test(Duration::from_millis(900))
+            .await;
+        node_a.set_simulate_symmetric_nat_for_test(true).await;
+        let node_b = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            test_dir.join("b"),
+            true,
+            Duration::from_millis(150),
+        );
+        node_b
+            .set_dcutr_punch_timeout_for_test(Duration::from_millis(900))
+            .await;
+        node_b.set_simulate_symmetric_nat_for_test(true).await;
+
+        node_a
+            .configure_bootstrap_peers(vec![boot_addr_str.clone()])
+            .await
+            .unwrap();
+        node_b
+            .configure_bootstrap_peers(vec![boot_addr_str])
+            .await
+            .unwrap();
+
+        node_b.enable_internet_connectivity(&id_b).await.unwrap();
+        node_a.enable_internet_connectivity(&id_a).await.unwrap();
+
+        let mut both_ready = false;
+        for _ in 0..80 {
+            let sb = node_b.status().await;
+            let sa = node_a.status().await;
+            if sb
+                .internet_status
+                .bootstrap_peers
+                .iter()
+                .any(|b| b.signaling_ready)
+                && sa
+                    .internet_status
+                    .bootstrap_peers
+                    .iter()
+                    .any(|b| b.signaling_ready)
+            {
+                both_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(both_ready);
+
+        let mut dht_ok = false;
+        for _ in 0..10 {
+            if node_a.lookup_internet_peer(&peer_b_str).await.is_ok() {
+                dht_ok = true;
+                break;
+            }
+            node_b.refresh_internet_connectivity().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(dht_ok);
+
+        // Both A and B simulate symmetric NAT (blocking all direct TCP & hole punches while keeping
+        // temporary /p2p-circuit signaling open) -> DCUtR MUST fail and NEVER fall back to relay!
+        let dial_err = node_a.connect_to_peer(&peer_b_str).await.expect_err(
+            "Failed NAT hole punch must fail honestly rather than falling back to Circuit Relay",
+        );
+        assert!(
+            dial_err.to_lowercase().contains("direct")
+                || dial_err.to_lowercase().contains("hole")
+                || dial_err.to_lowercase().contains("nat"),
+            "Unexpected error text: {dial_err}"
+        );
+
+        // Allow signaling close events to settle across both tasks.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let sa = node_a.status().await;
+        let sb = node_b.status().await;
+        assert_eq!(sa.connected_peers, 0);
+        assert_eq!(sb.connected_peers, 0);
+        assert!(sb.pending_connection_requests.is_empty());
+        assert!(sa.pending_connection_requests.is_empty());
+        assert_eq!(node_a.open_signaling_links_count_for_test().await, 0);
+        assert_eq!(node_b.open_signaling_links_count_for_test().await, 0);
+
+        let attempt = sa
+            .peer_connection_states
+            .iter()
+            .find(|s| s.peer_id == peer_b_str)
+            .unwrap();
+        assert_eq!(attempt.state, PeerConnectionState::Failed);
+        assert_eq!(attempt.stage, DirectConnectionStage::DirectConnectionFailed);
+
+        node_a.stop().await;
+        node_b.stop().await;
+        let _ = boot_stop.send(());
+        let _ = boot_handle.await;
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn stage26_autonat_public_reachability_and_direct_connection_without_signaling() {
         let test_dir =
             std::env::temp_dir().join(format!("shadowshare-s26-autonat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_dir);
         std::fs::create_dir_all(&test_dir).unwrap();
 
-        let (relay_pid, relay_addr, relay_stop, relay_handle) = spawn_test_infra_server().await;
-        let _ = relay_pid;
-        let relay_addr_str = relay_addr.to_string();
+        let (_boot_pid, boot_addr, boot_stop, boot_handle) =
+            spawn_test_infra_server_with_options(true).await;
+        let boot_addr_str = boot_addr.to_string();
 
         let (id_a, _) = create_test_identity();
         let (id_b, peer_b_str) = create_test_identity();
@@ -5780,7 +6861,7 @@ mod tests {
         );
 
         node_a
-            .configure_internet_infrastructure(vec![relay_addr_str.clone()], vec![relay_addr_str])
+            .configure_bootstrap_peers(vec![boot_addr_str])
             .await
             .unwrap();
         node_a.enable_internet_connectivity(&id_a).await.unwrap();
@@ -5800,20 +6881,233 @@ mod tests {
             "AutoNAT with reachable external address should confirm Public reachability"
         );
 
-        // Also verify direct-route classification on approved local peer connection
+        // Direct reachable peer connects cleanly without opening any signaling circuit
         let status_b = node_b.start_local_network_discovery(&id_b).await.unwrap();
         connect_and_approve_pair(&node_a, &node_b, &peer_b_str, &status_b).await;
         let sa = node_a.status().await;
         assert_eq!(sa.connected_peers, 1);
         assert_eq!(
-            sa.connected_peer_details[0].route_type,
-            super::super::state::ConnectionRouteType::Direct
+            sa.connected_peer_details[0].stage,
+            DirectConnectionStage::ConnectedDirectly
+        );
+        assert!(!sa.connected_peer_details[0].established_via_nat_punch);
+        assert_eq!(node_a.open_signaling_links_count_for_test().await, 0);
+        assert!(
+            !sa.recent_lifecycle_events
+                .iter()
+                .any(|e| e.event_type == "SignalingCircuitOpened"),
+            "Direct peer connection must not touch any Circuit Relay signaling link"
         );
 
         node_a.stop().await;
         node_b.stop().await;
-        let _ = relay_stop.send(());
-        let _ = relay_handle.await;
+        let _ = boot_stop.send(());
+        let _ = boot_handle.await;
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn stage26_relayed_signaling_rejects_app_protocols_and_closes_circuit() {
+        let test_dir =
+            std::env::temp_dir().join(format!("shadowshare-s26-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let (_boot_pid, boot_addr, boot_stop, boot_handle) = spawn_test_infra_server().await;
+        let boot_addr_str = boot_addr.to_string();
+
+        let (id_b, peer_b_str) = create_test_identity();
+        let peer_b = PeerId::from_str(&peer_b_str).unwrap();
+        let node_b = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            test_dir.clone(),
+            true,
+            Duration::from_millis(150),
+        );
+        node_b
+            .configure_bootstrap_peers(vec![boot_addr_str])
+            .await
+            .unwrap();
+        node_b.enable_internet_connectivity(&id_b).await.unwrap();
+
+        let mut b_ready = false;
+        for _ in 0..80 {
+            let sb = node_b.status().await;
+            if sb
+                .internet_status
+                .bootstrap_peers
+                .iter()
+                .any(|b| b.signaling_ready)
+            {
+                b_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(b_ready, "Node B should become signaling-ready for test");
+
+        // Build a raw libp2p client peer attempting to misuse the temporary signaling circuit
+        // for `approval` and `peer_control` messages.
+        let rogue_key = Keypair::generate_ed25519();
+        let mut rogue = SwarmBuilder::with_existing_identity(rogue_key)
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_dns()
+            .unwrap()
+            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|key, relay_client| {
+                ShadowBehaviour::new(
+                    key.public(),
+                    relay_client,
+                    false,
+                    0,
+                    Duration::from_secs(10),
+                    Duration::from_secs(18),
+                    Duration::from_secs(5),
+                    true,
+                    Duration::from_secs(3),
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .build();
+        rogue
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+
+        let relay_circuit_to_b: Multiaddr = boot_addr
+            .clone()
+            .with(Protocol::P2pCircuit)
+            .with(Protocol::P2p(peer_b));
+
+        // Attempt 1: send ApprovalRequest over relayed `/p2p-circuit` signaling link
+        rogue
+            .dial(
+                DialOpts::peer_id(peer_b)
+                    .addresses(vec![relay_circuit_to_b.clone()])
+                    .condition(PeerCondition::Always)
+                    .allocate_new_port()
+                    .build(),
+            )
+            .unwrap();
+
+        let mut approval_blocked = false;
+        let deadline1 = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline1 && !approval_blocked {
+            match tokio::time::timeout(Duration::from_millis(200), rogue.select_next_some()).await {
+                Ok(SwarmEvent::ConnectionEstablished {
+                    peer_id, endpoint, ..
+                }) if peer_id == peer_b && endpoint.is_relayed() => {
+                    rogue.behaviour_mut().approval.send_request(
+                        &peer_b,
+                        ApprovalRequest {
+                            protocol_version: 1,
+                        },
+                    );
+                }
+                Ok(SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(
+                    request_response::Event::Message {
+                        message:
+                            request_response::Message::Response {
+                                response: ApprovalResponse::Rejected { .. },
+                                ..
+                            },
+                        ..
+                    },
+                )))
+                | Ok(SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(
+                    request_response::Event::OutboundFailure { .. },
+                ))) => {
+                    approval_blocked = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            approval_blocked,
+            "Node B must reject ApprovalRequest sent over relayed circuit"
+        );
+
+        // Attempt 2: send PeerControl TransferOffer over relayed `/p2p-circuit` signaling link
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rogue
+            .dial(
+                DialOpts::peer_id(peer_b)
+                    .addresses(vec![relay_circuit_to_b])
+                    .condition(PeerCondition::Always)
+                    .allocate_new_port()
+                    .build(),
+            )
+            .unwrap();
+
+        let mut control_blocked = false;
+        let deadline2 = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline2 && !control_blocked {
+            match tokio::time::timeout(Duration::from_millis(200), rogue.select_next_some()).await {
+                Ok(SwarmEvent::ConnectionEstablished {
+                    peer_id, endpoint, ..
+                }) if peer_id == peer_b && endpoint.is_relayed() => {
+                    rogue.behaviour_mut().peer_control.send_request(
+                        &peer_b,
+                        PeerControlMessage::TransferOffer {
+                            transfer_id: "rogue-offer-over-relay".to_string(),
+                            file_name: "evil.txt".to_string(),
+                            file_size: 128,
+                            file_type: "text/plain".to_string(),
+                        },
+                    );
+                }
+                Ok(SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(
+                    request_response::Event::Message {
+                        message: request_response::Message::Response { response, .. },
+                        ..
+                    },
+                ))) if !response.ok => {
+                    control_blocked = true;
+                }
+                Ok(SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(
+                    request_response::Event::OutboundFailure { .. },
+                ))) => {
+                    control_blocked = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            control_blocked,
+            "Node B must reject PeerControl TransferOffer sent over relayed circuit"
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let sb = node_b.status().await;
+        let tx_b = node_b.get_transfers_state().await;
+        assert!(sb.pending_connection_requests.is_empty());
+        assert_eq!(sb.connected_peers, 0);
+        assert!(tx_b.pending_incoming.is_empty());
+        assert_eq!(node_b.open_signaling_links_count_for_test().await, 0);
+        assert!(
+            sb.recent_lifecycle_events
+                .iter()
+                .any(|e| e.event_type == "BlockedApprovalOnSignalingCircuit"),
+            "Should audit-log blocked Approval protocol attempt on signaling circuit"
+        );
+        assert!(
+            sb.recent_lifecycle_events
+                .iter()
+                .any(|e| e.event_type == "BlockedPeerControlOnSignalingCircuit"),
+            "Should audit-log blocked PeerControl protocol attempt on signaling circuit"
+        );
+
+        node_b.stop().await;
+        let _ = boot_stop.send(());
+        let _ = boot_handle.await;
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

@@ -6,8 +6,8 @@ use libp2p::{Multiaddr, PeerId, autonat, swarm::DialError};
 use super::internet::{ensure_peer_p2p_suffix, is_public_multiaddr, is_relayed_multiaddr};
 use super::logging::{ConnectionLifecycleLog, MAX_LIFECYCLE_LOG_ENTRIES};
 use super::state::{
-    ConnectedPeerInfo, ConnectionRouteType, DiscoveredPeerInfo, InfrastructurePeerStatus,
-    InfrastructureStatus, InternetConnectivitySnapshot, InternetReachability, NatTraversalState,
+    ConnectedPeerInfo, DirectConnectionStage, DiscoveredPeerInfo, InfrastructurePeerStatus,
+    InfrastructureStatus, InternetConnectivitySnapshot, InternetReachability,
     PeerConnectionAttemptInfo, PeerConnectionState, PeerDiscoverySource, PendingConnectionRequest,
 };
 
@@ -19,8 +19,7 @@ pub struct ActivePeerConnection {
     pub connection_addresses: BTreeMap<String, String>,
     pub connected_at: Instant,
     pub connected_at_ms: u64,
-    pub route_type: ConnectionRouteType,
-    pub nat_traversal_state: NatTraversalState,
+    pub established_via_nat_punch: bool,
     pub nat_diagnostics: Option<String>,
 }
 
@@ -49,14 +48,19 @@ pub struct RuntimeTelemetry {
     pub discovered_addr_deadlines: BTreeMap<(String, String), Instant>,
     pub discovered_addr_sources: BTreeMap<(String, String), PeerDiscoverySource>,
     pub discovered_addr_expiry_ms: BTreeMap<(String, String), u64>,
+    /// Internal-only ephemeral `/p2p-circuit` DCUtR signaling hints keyed by remote PeerId.
+    /// Never exposed as application peer routes or shareable addresses.
+    pub peer_signaling_hints: BTreeMap<String, Vec<String>>,
+    pub peer_signaling_deadlines: BTreeMap<String, (Instant, u64)>,
     pub local_discovery_active: bool,
     pub local_discovery_generation: u64,
     pub remote_discovery_states: BTreeMap<String, RemoteDiscoveryState>,
     pub withdrawal_suppression_window: Duration,
     pub status_version: u64,
-    /// Only connections that have completed Noise authentication AND explicit user approval.
+    /// Only connections that are genuinely direct TCP, completed Noise authentication,
+    /// AND received explicit user approval.
     pub active_connections: BTreeMap<String, ActivePeerConnection>,
-    /// Tracks remote addresses of Noise-authenticated connections awaiting approval.
+    /// Tracks remote addresses of direct Noise-authenticated connections awaiting approval.
     pub unapproved_connections: BTreeMap<String, (String, String)>,
     /// Pending incoming approval requests keyed by `request_id`.
     pub pending_requests: BTreeMap<String, PendingInboundRecord>,
@@ -64,8 +68,9 @@ pub struct RuntimeTelemetry {
     pub recent_events: VecDeque<ConnectionLifecycleLog>,
     pub last_error: Option<String>,
     pub discovery_error: Option<String>,
-    // Stage 2.6 Internet-wide connectivity telemetry
+    // Stage 2.6 Internet-wide direct P2P + DCUtR signaling telemetry
     pub internet_enabled: bool,
+    pub internet_stage: DirectConnectionStage,
     pub reachability: InternetReachability,
     pub reachability_confidence: usize,
     pub autonat_diagnostics: Option<String>,
@@ -74,9 +79,9 @@ pub struct RuntimeTelemetry {
     pub dht_status: String,
     pub nat_traversal_summary: String,
     pub configured_bootstrap_addrs: Vec<String>,
-    pub configured_relay_addrs: Vec<String>,
     pub bootstrap_peers: BTreeMap<String, InfrastructurePeerStatus>,
-    pub relay_peers: BTreeMap<String, InfrastructurePeerStatus>,
+    /// Temporary `/p2p-circuit` DCUtR signaling connections currently open (never application connections).
+    pub open_signaling_connections: usize,
     pub last_lookup_error: Option<String>,
 }
 
@@ -88,6 +93,8 @@ impl Default for RuntimeTelemetry {
             discovered_addr_deadlines: BTreeMap::new(),
             discovered_addr_sources: BTreeMap::new(),
             discovered_addr_expiry_ms: BTreeMap::new(),
+            peer_signaling_hints: BTreeMap::new(),
+            peer_signaling_deadlines: BTreeMap::new(),
             local_discovery_active: false,
             local_discovery_generation: 0,
             remote_discovery_states: BTreeMap::new(),
@@ -101,6 +108,7 @@ impl Default for RuntimeTelemetry {
             last_error: None,
             discovery_error: None,
             internet_enabled: false,
+            internet_stage: DirectConnectionStage::DiscoveringPeer,
             reachability: InternetReachability::Unknown,
             reachability_confidence: 0,
             autonat_diagnostics: None,
@@ -109,9 +117,8 @@ impl Default for RuntimeTelemetry {
             dht_status: "Inactive".to_string(),
             nat_traversal_summary: "Idle".to_string(),
             configured_bootstrap_addrs: Vec::new(),
-            configured_relay_addrs: Vec::new(),
             bootstrap_peers: BTreeMap::new(),
-            relay_peers: BTreeMap::new(),
+            open_signaling_connections: 0,
             last_lookup_error: None,
         }
     }
@@ -160,7 +167,7 @@ impl RuntimeTelemetry {
     }
 
     pub fn is_infrastructure_peer(&self, peer_id: &str) -> bool {
-        self.bootstrap_peers.contains_key(peer_id) || self.relay_peers.contains_key(peer_id)
+        self.bootstrap_peers.contains_key(peer_id)
     }
 
     pub fn recompute_discovered_peer_metadata(&mut self, peer_str: &str) {
@@ -168,19 +175,12 @@ impl RuntimeTelemetry {
             return;
         };
 
-        let mut has_direct = false;
-        let mut has_relayed = false;
         let mut best_source = PeerDiscoverySource::LanMdns;
         let mut best_priority = 0u8;
         let mut max_expiry_ms: Option<u64> = None;
 
+        record.addresses.retain(|a| !a.contains("/p2p-circuit"));
         for addr_str in &record.addresses {
-            if addr_str.contains("/p2p-circuit") {
-                has_relayed = true;
-            } else {
-                has_direct = true;
-            }
-
             let src = self
                 .discovered_addr_sources
                 .get(&(peer_str.to_string(), addr_str.clone()))
@@ -189,8 +189,7 @@ impl RuntimeTelemetry {
             let prio = match src {
                 PeerDiscoverySource::LanMdns => 1,
                 PeerDiscoverySource::Manual => 2,
-                PeerDiscoverySource::RelayDirectory => 3,
-                PeerDiscoverySource::InternetDht => 4,
+                PeerDiscoverySource::InternetDht => 3,
             };
             if prio >= best_priority {
                 best_priority = prio;
@@ -206,22 +205,29 @@ impl RuntimeTelemetry {
             }
         }
 
-        record.has_direct_address = has_direct;
-        record.has_relayed_address = has_relayed;
+        let has_signaling = self
+            .peer_signaling_hints
+            .get(peer_str)
+            .is_some_and(|v| !v.is_empty());
+        if has_signaling {
+            if record.addresses.is_empty() || best_priority < 3 {
+                best_source = PeerDiscoverySource::InternetDht;
+            }
+            if let Some((_, exp_ms)) = self.peer_signaling_deadlines.get(peer_str) {
+                max_expiry_ms = Some(max_expiry_ms.map_or(*exp_ms, |cur| cur.max(*exp_ms)));
+            }
+        }
+
+        record.nat_signaling_available = has_signaling;
         record.discovery_source = best_source;
         record.expires_at_ms = max_expiry_ms;
     }
 
-    pub fn sync_configured_infrastructure(
-        &mut self,
-        bootstrap_entries: &[(PeerId, Multiaddr)],
-        relay_entries: &[(PeerId, Multiaddr)],
-    ) {
+    pub fn sync_configured_bootstrap(&mut self, bootstrap_entries: &[(PeerId, Multiaddr)]) {
         self.configured_bootstrap_addrs = bootstrap_entries
             .iter()
             .map(|(_, a)| a.to_string())
             .collect();
-        self.configured_relay_addrs = relay_entries.iter().map(|(_, a)| a.to_string()).collect();
 
         let prev_boot = std::mem::take(&mut self.bootstrap_peers);
         for (pid, addr) in bootstrap_entries {
@@ -235,75 +241,38 @@ impl RuntimeTelemetry {
                     address: addr_str,
                     peer_id: pid_str.clone(),
                     status: InfrastructureStatus::Configured,
-                    reserved_circuit_addr: None,
+                    signaling_ready: false,
                     last_error: None,
                 });
             self.bootstrap_peers.insert(pid_str, entry);
         }
 
-        let prev_relay = std::mem::take(&mut self.relay_peers);
-        for (pid, addr) in relay_entries {
-            let pid_str = pid.to_string();
-            let addr_str = addr.to_string();
-            let entry = prev_relay
-                .get(&pid_str)
-                .filter(|prev| prev.address == addr_str)
-                .cloned()
-                .unwrap_or(InfrastructurePeerStatus {
-                    address: addr_str,
-                    peer_id: pid_str.clone(),
-                    status: InfrastructureStatus::Configured,
-                    reserved_circuit_addr: None,
-                    last_error: None,
-                });
-            self.relay_peers.insert(pid_str, entry);
-        }
-
-        // Infrastructure relays/bootstrap servers must not clutter application peer discovery.
-        let infra_ids: Vec<String> = self
-            .bootstrap_peers
-            .keys()
-            .chain(self.relay_peers.keys())
-            .cloned()
-            .collect();
+        // Bootstrap/DHT helpers must not clutter application peer discovery.
+        let infra_ids: Vec<String> = self.bootstrap_peers.keys().cloned().collect();
         for id in infra_ids {
             self.remove_discovered_peer(&id);
         }
         self.bump_status_version();
     }
 
-    pub fn update_infrastructure_status(
+    pub fn update_bootstrap_status(
         &mut self,
         peer_id: &str,
-        is_relay_event: bool,
         status: InfrastructureStatus,
-        reserved_circuit_addr: Option<String>,
+        signaling_ready: Option<bool>,
         last_error: Option<String>,
     ) {
         if let Some(entry) = self.bootstrap_peers.get_mut(peer_id) {
-            if !is_relay_event {
-                entry.status = status;
-                entry.last_error = last_error.clone();
+            entry.status = status;
+            if let Some(ready) = signaling_ready {
+                entry.signaling_ready = ready;
             } else if matches!(
-                entry.status,
-                InfrastructureStatus::Configured | InfrastructureStatus::Connecting
+                status,
+                InfrastructureStatus::Failed | InfrastructureStatus::Configured
             ) {
-                entry.status = InfrastructureStatus::Connected;
+                entry.signaling_ready = false;
             }
-        }
-        if let Some(entry) = self.relay_peers.get_mut(peer_id) {
-            if is_relay_event || !matches!(entry.status, InfrastructureStatus::Reserved) {
-                entry.status = status;
-                if let Some(circ) = reserved_circuit_addr {
-                    entry.reserved_circuit_addr = Some(circ);
-                } else if matches!(
-                    status,
-                    InfrastructureStatus::Failed | InfrastructureStatus::Configured
-                ) {
-                    entry.reserved_circuit_addr = None;
-                }
-                entry.last_error = last_error;
-            }
+            entry.last_error = last_error;
         }
         self.recompute_shareable_addresses(None);
         self.bump_status_version();
@@ -315,6 +284,9 @@ impl RuntimeTelemetry {
 
         for addr_str in &self.public_addresses {
             if let Ok(parsed) = addr_str.parse::<Multiaddr>() {
+                if is_relayed_multiaddr(&parsed) || !is_public_multiaddr(&parsed) {
+                    continue;
+                }
                 if let Some(pid) = pid_opt {
                     let full = ensure_peer_p2p_suffix(&parsed, pid).to_string();
                     if !shareable.contains(&full) {
@@ -326,19 +298,8 @@ impl RuntimeTelemetry {
             }
         }
 
-        for relay in self.relay_peers.values() {
-            if let Some(circ) = &relay.reserved_circuit_addr {
-                if let (Ok(parsed), Some(pid)) = (circ.parse::<Multiaddr>(), pid_opt) {
-                    let full = ensure_peer_p2p_suffix(&parsed, pid).to_string();
-                    if !shareable.contains(&full) {
-                        shareable.push(full);
-                    }
-                } else if !shareable.contains(circ) {
-                    shareable.push(circ.clone());
-                }
-            }
-        }
-
+        // Never place `/p2p-circuit` addresses into user-shareable addresses; SHADOWSHARE only
+        // connects directly between peers.
         self.shareable_peer_addresses = shareable;
     }
 
@@ -389,26 +350,32 @@ impl RuntimeTelemetry {
                 if is_public_multiaddr(addr) && !is_relayed_multiaddr(addr) {
                     self.reachability = InternetReachability::Public;
                     let _ = self.record_public_address_candidate(addr, local_peer_id);
+                    if self.internet_enabled {
+                        self.internet_stage = DirectConnectionStage::DiscoveringPeer;
+                    }
                 } else {
                     self.reachability = InternetReachability::BehindNat;
+                    if self.internet_enabled {
+                        self.internet_stage = DirectConnectionStage::DiscoveringPeer;
+                    }
                 }
             }
             autonat::NatStatus::Private => {
-                let has_reserved_relay = self
-                    .relay_peers
-                    .values()
-                    .any(|r| matches!(r.status, InfrastructureStatus::Reserved));
-                self.reachability = if !has_reserved_relay
+                let any_signaling = self.bootstrap_peers.values().any(|b| b.signaling_ready);
+                self.reachability = if !any_signaling
+                    && !self.bootstrap_peers.is_empty()
                     && self
-                        .relay_peers
+                        .bootstrap_peers
                         .values()
-                        .all(|r| matches!(r.status, InfrastructureStatus::Failed))
-                    && !self.relay_peers.is_empty()
+                        .all(|b| matches!(b.status, InfrastructureStatus::Failed))
                 {
                     InternetReachability::RestrictiveNat
                 } else {
                     InternetReachability::BehindNat
                 };
+                if self.internet_enabled {
+                    self.internet_stage = DirectConnectionStage::DiscoveringPeer;
+                }
             }
             autonat::NatStatus::Unknown => {
                 self.reachability = InternetReachability::Unknown;
@@ -425,16 +392,17 @@ impl RuntimeTelemetry {
         reason: &str,
     ) {
         self.internet_enabled = true;
+        self.internet_stage = DirectConnectionStage::CheckingReachability;
         self.last_lookup_error = None;
-        self.dht_status = if self.configured_bootstrap_addrs.is_empty()
-            && self.configured_relay_addrs.is_empty()
-        {
-            "Ready (no bootstrap configured — manual multiaddr or configure bootstrap)".to_string()
+        self.dht_status = if self.configured_bootstrap_addrs.is_empty() {
+            "Ready (no bootstrap configured — direct multiaddr lookup or add bootstrap peer)"
+                .to_string()
         } else {
-            "Connecting to bootstrap / relay peers".to_string()
+            "Connecting to bootstrap peers (DHT & AutoNAT)".to_string()
         };
         if self.nat_traversal_summary == "Idle" {
-            self.nat_traversal_summary = "Probing reachability via AutoNAT".to_string();
+            self.nat_traversal_summary =
+                "Checking reachability via AutoNAT (DCUtR direct hole-punching ready)".to_string();
         }
         self.recompute_shareable_addresses(Some(local_peer_id));
         self.bump_status_version();
@@ -458,26 +426,25 @@ impl RuntimeTelemetry {
         reason: &str,
     ) {
         self.internet_enabled = false;
+        self.internet_stage = DirectConnectionStage::DiscoveringPeer;
         self.reachability = InternetReachability::Unknown;
         self.reachability_confidence = 0;
         self.autonat_diagnostics = None;
         self.public_addresses.clear();
         self.shareable_peer_addresses.clear();
+        self.peer_signaling_hints.clear();
+        self.peer_signaling_deadlines.clear();
         self.dht_status = "Inactive".to_string();
         self.nat_traversal_summary = "Idle".to_string();
         self.last_lookup_error = None;
 
         for peer in self.bootstrap_peers.values_mut() {
             peer.status = InfrastructureStatus::Configured;
-            peer.last_error = None;
-        }
-        for peer in self.relay_peers.values_mut() {
-            peer.status = InfrastructureStatus::Configured;
-            peer.reserved_circuit_addr = None;
+            peer.signaling_ready = false;
             peer.last_error = None;
         }
 
-        // Remove only non-LAN discovered addresses so live mDNS peers remain intact.
+        // Remove only non-LAN discovered addresses and non-LAN signaling-only peers so live mDNS peers remain intact.
         let non_lan_pairs: Vec<(String, String)> = self
             .discovered_addr_sources
             .iter()
@@ -486,6 +453,20 @@ impl RuntimeTelemetry {
             .collect();
         for (peer_str, addr_str) in non_lan_pairs {
             self.remove_single_discovered_addr(&peer_str, &addr_str);
+        }
+        let non_lan_empty_peers: Vec<String> = self
+            .discovered_peers
+            .iter()
+            .filter(|(_, info)| {
+                info.addresses.is_empty() && info.discovery_source != PeerDiscoverySource::LanMdns
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for peer_str in non_lan_empty_peers {
+            self.discovered_peers.remove(&peer_str);
+        }
+        for peer_str in self.discovered_peers.keys().cloned().collect::<Vec<_>>() {
+            self.recompute_discovered_peer_metadata(&peer_str);
         }
 
         self.bump_status_version();
@@ -502,9 +483,10 @@ impl RuntimeTelemetry {
         );
     }
 
-    pub fn internet_snapshot(&self, local_peer_id: Option<&str>) -> InternetConnectivitySnapshot {
-        let mut snap = InternetConnectivitySnapshot {
+    pub fn internet_snapshot(&self, _local_peer_id: Option<&str>) -> InternetConnectivitySnapshot {
+        InternetConnectivitySnapshot {
             enabled: self.internet_enabled,
+            stage: self.internet_stage,
             reachability: self.reachability,
             reachability_confidence: self.reachability_confidence,
             autonat_diagnostics: self.autonat_diagnostics.clone(),
@@ -513,31 +495,9 @@ impl RuntimeTelemetry {
             dht_status: self.dht_status.clone(),
             nat_traversal_summary: self.nat_traversal_summary.clone(),
             configured_bootstrap_addrs: self.configured_bootstrap_addrs.clone(),
-            configured_relay_addrs: self.configured_relay_addrs.clone(),
             bootstrap_peers: self.bootstrap_peers.values().cloned().collect(),
-            relay_peers: self.relay_peers.values().cloned().collect(),
             last_lookup_error: self.last_lookup_error.clone(),
-        };
-        if snap.shareable_peer_addresses.is_empty() && snap.enabled {
-            if let Some(pid) = local_peer_id {
-                snap.shareable_peer_addresses = snap
-                    .relay_peers
-                    .iter()
-                    .filter_map(|r| r.reserved_circuit_addr.clone())
-                    .map(|c| {
-                        c.parse::<Multiaddr>()
-                            .ok()
-                            .and_then(|ma| {
-                                pid.parse::<PeerId>()
-                                    .ok()
-                                    .map(|p| ensure_peer_p2p_suffix(&ma, p).to_string())
-                            })
-                            .unwrap_or(c)
-                    })
-                    .collect();
-            }
         }
-        snap
     }
 
     fn remove_single_discovered_addr(&mut self, peer_str: &str, addr_str: &str) -> bool {
@@ -546,9 +506,13 @@ impl RuntimeTelemetry {
         self.discovered_addr_sources.remove(&key);
         self.discovered_addr_expiry_ms.remove(&key);
 
+        let has_signaling = self
+            .peer_signaling_hints
+            .get(peer_str)
+            .is_some_and(|v| !v.is_empty());
         let remove_peer = if let Some(record) = self.discovered_peers.get_mut(peer_str) {
             record.addresses.retain(|a| a != addr_str);
-            record.addresses.is_empty()
+            record.addresses.is_empty() && !has_signaling
         } else {
             false
         };
@@ -652,10 +616,15 @@ impl RuntimeTelemetry {
 
     /// Records verified internet-discovered peer addresses (DHT, manual lookup, or relay directory).
     #[allow(clippy::too_many_arguments)]
+    /// Records an internet peer discovered via DHT or manual direct lookup.
+    /// Direct addresses populate `DiscoveredPeerInfo.addresses` (filtering out `/p2p-circuit` and LAN IPs on DHT);
+    /// ephemeral DCUtR `/p2p-circuit` signaling hints are stored strictly internally in `peer_signaling_hints`
+    /// and never exposed as application routes.
     pub fn record_internet_discovered_peer(
         &mut self,
         peer_id: PeerId,
-        addrs: Vec<Multiaddr>,
+        direct_addrs: Vec<Multiaddr>,
+        signaling_addrs: Vec<Multiaddr>,
         source: PeerDiscoverySource,
         local_peer_id: Option<&str>,
         now: Instant,
@@ -671,11 +640,75 @@ impl RuntimeTelemetry {
         let expiry_ms = now_ms.saturating_add(ttl.as_millis() as u64);
         let mut accepted = 0usize;
 
-        for addr in addrs {
-            if is_relayed_multiaddr(&addr) == false
-                && !is_public_multiaddr(&addr)
-                && source == PeerDiscoverySource::InternetDht
-            {
+        let mut normalized_hints = Vec::new();
+        for saddr in signaling_addrs {
+            if is_relayed_multiaddr(&saddr) {
+                let canonical = ensure_peer_p2p_suffix(&saddr, peer_id).to_string();
+                if !normalized_hints.contains(&canonical) {
+                    normalized_hints.push(canonical);
+                }
+            }
+        }
+        if !normalized_hints.is_empty() {
+            let existing = self
+                .peer_signaling_hints
+                .entry(peer_str.clone())
+                .or_default();
+            let mut changed = false;
+            for hint in &normalized_hints {
+                if !existing.contains(hint) {
+                    existing.push(hint.clone());
+                    changed = true;
+                }
+            }
+            self.peer_signaling_deadlines
+                .insert(peer_str.clone(), (deadline, expiry_ms));
+
+            let is_connected = self.active_connections.contains_key(&peer_str);
+            let is_new_peer = !self.discovered_peers.contains_key(&peer_str);
+            let record = self
+                .discovered_peers
+                .entry(peer_str.clone())
+                .or_insert_with(|| DiscoveredPeerInfo {
+                    peer_id: peer_str.clone(),
+                    addresses: Vec::new(),
+                    first_discovered_at_ms: now_ms,
+                    last_discovered_at_ms: now_ms,
+                    is_connected,
+                    discovery_source: source,
+                    nat_signaling_available: true,
+                    expires_at_ms: Some(expiry_ms),
+                });
+            record.last_discovered_at_ms = now_ms;
+            record.is_connected = is_connected;
+            record.nat_signaling_available = true;
+            self.recompute_discovered_peer_metadata(&peer_str);
+
+            if is_new_peer || changed {
+                self.log_discovery_event(
+                    now_ms,
+                    local_label,
+                    "InternetPeerSignalingHintRecorded",
+                    "Discovered",
+                    Some(peer_str.clone()),
+                    None,
+                    None,
+                    format!(
+                        "Recorded {} ephemeral DCUtR signaling hint(s) via {source:?}",
+                        normalized_hints.len()
+                    ),
+                    "remote",
+                );
+                self.bump_status_version();
+            }
+            accepted += normalized_hints.len();
+        }
+
+        for addr in direct_addrs {
+            if is_relayed_multiaddr(&addr) {
+                continue;
+            }
+            if !is_public_multiaddr(&addr) && source == PeerDiscoverySource::InternetDht {
                 // Ignore private RFC1918 addresses leaked into DHT records.
                 continue;
             }
@@ -698,8 +731,7 @@ impl RuntimeTelemetry {
                     last_discovered_at_ms: now_ms,
                     is_connected,
                     discovery_source: source,
-                    has_direct_address: !addr_str.contains("/p2p-circuit"),
-                    has_relayed_address: addr_str.contains("/p2p-circuit"),
+                    nat_signaling_available: !normalized_hints.is_empty(),
                     expires_at_ms: Some(expiry_ms),
                 });
 
@@ -906,8 +938,7 @@ impl RuntimeTelemetry {
                     last_discovered_at_ms: now_ms,
                     is_connected,
                     discovery_source: PeerDiscoverySource::LanMdns,
-                    has_direct_address: !addr_str.contains("/p2p-circuit"),
-                    has_relayed_address: addr_str.contains("/p2p-circuit"),
+                    nat_signaling_available: false,
                     expires_at_ms: Some(expiry_ms),
                 });
 
@@ -1103,7 +1134,9 @@ impl RuntimeTelemetry {
             .retain(|(p, _), _| p != peer_id);
         self.discovered_addr_expiry_ms
             .retain(|(p, _), _| p != peer_id);
-        let removed = self.discovered_peers.remove(peer_id).is_some();
+        let removed_hints = self.peer_signaling_hints.remove(peer_id).is_some();
+        self.peer_signaling_deadlines.remove(peer_id);
+        let removed = self.discovered_peers.remove(peer_id).is_some() || removed_hints;
         if removed {
             self.bump_status_version();
         }
@@ -1131,14 +1164,42 @@ impl RuntimeTelemetry {
             .collect();
 
         let mut removed_peers = Vec::new();
+
+        let expired_hint_peers: Vec<String> = self
+            .peer_signaling_deadlines
+            .iter()
+            .filter(|(_, (deadline, _))| now >= *deadline)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for peer_str in expired_hint_peers {
+            self.peer_signaling_deadlines.remove(&peer_str);
+            self.peer_signaling_hints.remove(&peer_str);
+            let remove_peer = if let Some(record) = self.discovered_peers.get(&peer_str) {
+                record.addresses.is_empty()
+            } else {
+                false
+            };
+            if remove_peer {
+                self.discovered_peers.remove(&peer_str);
+                removed_peers.push(peer_str.clone());
+                self.bump_status_version();
+            } else {
+                self.recompute_discovered_peer_metadata(&peer_str);
+            }
+        }
+
         for (peer_str, addr_str) in expired_pairs {
             let key = (peer_str.clone(), addr_str.clone());
             self.discovered_addr_deadlines.remove(&key);
             self.discovered_addr_sources.remove(&key);
             self.discovered_addr_expiry_ms.remove(&key);
+            let has_active_hints = self
+                .peer_signaling_hints
+                .get(&peer_str)
+                .is_some_and(|v| !v.is_empty());
             let remove_peer = if let Some(record) = self.discovered_peers.get_mut(&peer_str) {
                 record.addresses.retain(|a| a != &addr_str);
-                record.addresses.is_empty()
+                record.addresses.is_empty() && !has_active_hints
             } else {
                 false
             };
@@ -1179,43 +1240,110 @@ impl RuntimeTelemetry {
         removed_peers
     }
 
-    pub fn mark_connecting(&mut self, peer_id: &str, address: Option<String>, now_ms: u64) {
+    pub fn set_connection_attempt_stage(
+        &mut self,
+        peer_id: &str,
+        state: PeerConnectionState,
+        stage: DirectConnectionStage,
+        address: Option<String>,
+        last_error: Option<String>,
+        now_ms: u64,
+    ) {
+        let resolved_addr = address.or_else(|| {
+            self.connection_states
+                .get(peer_id)
+                .and_then(|s| s.address.clone())
+        });
+        if self.internet_enabled {
+            self.internet_stage = stage;
+        }
         self.connection_states.insert(
             peer_id.to_string(),
             PeerConnectionAttemptInfo {
                 peer_id: peer_id.to_string(),
-                address,
-                state: PeerConnectionState::Connecting,
-                last_error: None,
+                address: resolved_addr,
+                state,
+                stage,
+                last_error,
                 updated_at_ms: now_ms,
             },
+        );
+        self.bump_status_version();
+    }
+
+    pub fn mark_connecting(&mut self, peer_id: &str, address: Option<String>, now_ms: u64) {
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Connecting,
+            DirectConnectionStage::AttemptingDirectConnection,
+            address,
+            None,
+            now_ms,
+        );
+    }
+
+    pub fn mark_coordinating_nat_traversal(&mut self, peer_id: &str, now_ms: u64) {
+        self.nat_traversal_summary =
+            format!("Coordinating temporary DCUtR signaling for direct hole punch with {peer_id}");
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Connecting,
+            DirectConnectionStage::CoordinatingNatTraversal,
+            None,
+            None,
+            now_ms,
+        );
+    }
+
+    pub fn mark_establishing_direct_after_dcutr(
+        &mut self,
+        peer_id: &str,
+        direct_addr: Option<String>,
+        now_ms: u64,
+    ) {
+        self.nat_traversal_summary =
+            format!("DCUtR direct TCP punched for {peer_id}; closing temporary signaling circuit");
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Connecting,
+            DirectConnectionStage::EstablishingDirectConnection,
+            direct_addr,
+            None,
+            now_ms,
         );
     }
 
     pub fn mark_pending_approval(&mut self, peer_id: &str, address: Option<String>, now_ms: u64) {
-        self.connection_states.insert(
-            peer_id.to_string(),
-            PeerConnectionAttemptInfo {
-                peer_id: peer_id.to_string(),
-                address,
-                state: PeerConnectionState::PendingApproval,
-                last_error: None,
-                updated_at_ms: now_ms,
-            },
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::PendingApproval,
+            DirectConnectionStage::WaitingForPeerApproval,
+            address,
+            None,
+            now_ms,
         );
     }
 
-    pub fn record_approved_connection(
+    /// Records a connection that has completed Noise authentication AND explicit user approval.
+    /// Rejects any relayed `/p2p-circuit` endpoint — SHADOWSHARE never promotes signaling
+    /// connections into approved application sessions.
+    pub fn record_approved_direct_connection(
         &mut self,
         peer_id: &str,
         connection_id: &str,
         address: String,
+        is_relayed: bool,
+        established_via_nat_punch: bool,
+        nat_diagnostics: Option<String>,
         now_ms: u64,
-    ) {
-        self.unapproved_connections.remove(connection_id);
-        let incoming_is_relayed = address.contains("/p2p-circuit");
+    ) -> Result<(), String> {
+        if is_relayed || address.contains("/p2p-circuit") {
+            return Err(format!(
+                "Security rule enforced: refused to approve relayed circuit connection {connection_id} for {peer_id}."
+            ));
+        }
 
-        let is_new = !self.active_connections.contains_key(peer_id);
+        self.unapproved_connections.remove(connection_id);
         let entry = self
             .active_connections
             .entry(peer_id.to_string())
@@ -1226,24 +1354,8 @@ impl RuntimeTelemetry {
                 connection_addresses: BTreeMap::new(),
                 connected_at: Instant::now(),
                 connected_at_ms: now_ms,
-                route_type: if incoming_is_relayed {
-                    ConnectionRouteType::Relayed
-                } else {
-                    ConnectionRouteType::Direct
-                },
-                nat_traversal_state: if incoming_is_relayed {
-                    NatTraversalState::AttemptingHolePunch
-                } else {
-                    NatTraversalState::None
-                },
-                nat_diagnostics: if incoming_is_relayed {
-                    Some(
-                        "Connected via Circuit Relay v2; direct hole-punch negotiation eligible."
-                            .to_string(),
-                    )
-                } else {
-                    None
-                },
+                established_via_nat_punch,
+                nat_diagnostics: nat_diagnostics.clone(),
             });
 
         if !entry.connection_ids.iter().any(|id| id == connection_id) {
@@ -1252,21 +1364,12 @@ impl RuntimeTelemetry {
         entry
             .connection_addresses
             .insert(connection_id.to_string(), address.clone());
-
-        if !is_new {
-            if !incoming_is_relayed {
-                if matches!(entry.route_type, ConnectionRouteType::Relayed) {
-                    entry.route_type = ConnectionRouteType::UpgradedDirect;
-                    entry.nat_traversal_state = NatTraversalState::DirectEstablished;
-                    entry.nat_diagnostics = Some(
-                        "Direct P2P connection established alongside relayed circuit (upgraded)."
-                            .to_string(),
-                    );
-                }
-                entry.address = address.clone();
-            } else if entry.address.contains("/p2p-circuit") {
-                entry.address = address.clone();
-            }
+        entry.address = address;
+        if established_via_nat_punch {
+            entry.established_via_nat_punch = true;
+        }
+        if let Some(diag) = nat_diagnostics {
+            entry.nat_diagnostics = Some(diag);
         }
 
         let effective_addr = entry.address.clone();
@@ -1275,71 +1378,60 @@ impl RuntimeTelemetry {
             discovered.is_connected = true;
         }
 
-        self.connection_states.insert(
-            peer_id.to_string(),
-            PeerConnectionAttemptInfo {
-                peer_id: peer_id.to_string(),
-                address: Some(effective_addr),
-                state: PeerConnectionState::Connected,
-                last_error: None,
-                updated_at_ms: now_ms,
-            },
+        if established_via_nat_punch {
+            self.nat_traversal_summary =
+                format!("Direct P2P established via DCUtR NAT hole punch for {peer_id}");
+        }
+
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Connected,
+            DirectConnectionStage::ConnectedDirectly,
+            Some(effective_addr),
+            None,
+            now_ms,
         );
-        self.bump_status_version();
+        Ok(())
     }
 
-    pub fn record_dcutr_upgrade(
+    #[cfg(test)]
+    pub fn record_approved_connection(
         &mut self,
         peer_id: &str,
-        upgraded_conn_id: &str,
-        direct_addr: Option<String>,
+        connection_id: &str,
+        address: String,
         now_ms: u64,
-    ) {
-        let Some(entry) = self.active_connections.get_mut(peer_id) else {
-            return;
-        };
-        if !entry.connection_ids.iter().any(|id| id == upgraded_conn_id) {
-            entry.connection_ids.push(upgraded_conn_id.to_string());
-        }
-        if let Some(addr) = direct_addr {
-            entry
-                .connection_addresses
-                .insert(upgraded_conn_id.to_string(), addr.clone());
-            if !addr.contains("/p2p-circuit") {
-                entry.address = addr;
-            }
-        }
-        entry.route_type = ConnectionRouteType::UpgradedDirect;
-        entry.nat_traversal_state = NatTraversalState::DirectEstablished;
-        entry.nat_diagnostics =
-            Some("DCUtR hole-punch succeeded: upgraded relayed link to direct P2P.".to_string());
-
-        let effective_addr = entry.address.clone();
-        self.connection_states.insert(
-            peer_id.to_string(),
-            PeerConnectionAttemptInfo {
-                peer_id: peer_id.to_string(),
-                address: Some(effective_addr),
-                state: PeerConnectionState::Connected,
-                last_error: None,
-                updated_at_ms: now_ms,
-            },
-        );
-        self.nat_traversal_summary = format!("DCUtR upgraded {peer_id} to Direct P2P");
-        self.bump_status_version();
+    ) -> Result<(), String> {
+        let is_relayed = address.contains("/p2p-circuit");
+        self.record_approved_direct_connection(
+            peer_id,
+            connection_id,
+            address,
+            is_relayed,
+            false,
+            None,
+            now_ms,
+        )
     }
 
-    pub fn record_dcutr_failure(&mut self, peer_id: &str, err: String) {
-        self.nat_traversal_summary = format!("Relay fallback active for {peer_id}: {err}");
-        if let Some(entry) = self.active_connections.get_mut(peer_id) {
-            if matches!(entry.route_type, ConnectionRouteType::Relayed) {
-                entry.nat_traversal_state = NatTraversalState::HolePunchFailedFallbackRelay;
-                entry.nat_diagnostics = Some(format!(
-                    "Direct hole-punch unavailable ({err}); continuing securely via Circuit Relay v2."
-                ));
-            }
+    pub fn record_dcutr_failure(&mut self, peer_id: &str, err: String, now_ms: u64) {
+        self.nat_traversal_summary =
+            format!("Direct hole punch failed for {peer_id} ({err}); signaling circuit closed");
+        if let Some(discovered) = self.discovered_peers.get_mut(peer_id) {
+            discovered.is_connected = self.active_connections.contains_key(peer_id);
         }
-        self.bump_status_version();
+        if !self.active_connections.contains_key(peer_id) {
+            self.set_connection_attempt_stage(
+                peer_id,
+                PeerConnectionState::Failed,
+                DirectConnectionStage::DirectConnectionFailed,
+                None,
+                Some(err),
+                now_ms,
+            );
+        } else {
+            self.bump_status_version();
+        }
     }
 
     pub fn record_connection_closed(
@@ -1363,16 +1455,7 @@ impl RuntimeTelemetry {
             entry.connection_ids.retain(|id| id != connection_id);
             entry.connection_addresses.remove(connection_id);
             if had_matching_conn && !entry.connection_ids.is_empty() && remaining_established > 0 {
-                if let Some(best_direct) = entry
-                    .connection_addresses
-                    .values()
-                    .find(|a| !a.contains("/p2p-circuit"))
-                    .cloned()
-                {
-                    entry.address = best_direct;
-                } else if let Some(any_remaining) =
-                    entry.connection_addresses.values().next().cloned()
-                {
+                if let Some(any_remaining) = entry.connection_addresses.values().next().cloned() {
                     entry.address = any_remaining;
                 }
             }
@@ -1394,17 +1477,14 @@ impl RuntimeTelemetry {
                     .and_then(|s| s.address.clone())
             });
 
-            self.connection_states.insert(
-                peer_id.to_string(),
-                PeerConnectionAttemptInfo {
-                    peer_id: peer_id.to_string(),
-                    address: existing_addr,
-                    state: PeerConnectionState::Disconnected,
-                    last_error: reason,
-                    updated_at_ms: now_ms,
-                },
+            self.set_connection_attempt_stage(
+                peer_id,
+                PeerConnectionState::Disconnected,
+                DirectConnectionStage::DiscoveringPeer,
+                existing_addr,
+                reason,
+                now_ms,
             );
-            self.bump_status_version();
         } else if removed_pending && !self.active_connections.contains_key(peer_id) {
             let existing_addr = self
                 .connection_states
@@ -1417,19 +1497,15 @@ impl RuntimeTelemetry {
                 )
             });
             if should_update {
-                self.connection_states.insert(
-                    peer_id.to_string(),
-                    PeerConnectionAttemptInfo {
-                        peer_id: peer_id.to_string(),
-                        address: existing_addr,
-                        state: PeerConnectionState::Disconnected,
-                        last_error: reason.or_else(|| {
-                            Some("Remote peer disconnected before approval.".to_string())
-                        }),
-                        updated_at_ms: now_ms,
-                    },
+                self.set_connection_attempt_stage(
+                    peer_id,
+                    PeerConnectionState::Disconnected,
+                    DirectConnectionStage::DirectConnectionFailed,
+                    existing_addr,
+                    reason
+                        .or_else(|| Some("Remote peer disconnected before approval.".to_string())),
+                    now_ms,
                 );
-                self.bump_status_version();
             }
         }
     }
@@ -1439,22 +1515,14 @@ impl RuntimeTelemetry {
             discovered.is_connected = self.active_connections.contains_key(peer_id);
         }
 
-        let existing_addr = self
-            .connection_states
-            .get(peer_id)
-            .and_then(|s| s.address.clone());
-
-        self.connection_states.insert(
-            peer_id.to_string(),
-            PeerConnectionAttemptInfo {
-                peer_id: peer_id.to_string(),
-                address: existing_addr,
-                state: PeerConnectionState::Rejected,
-                last_error: Some(reason),
-                updated_at_ms: now_ms,
-            },
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Rejected,
+            DirectConnectionStage::DirectConnectionFailed,
+            None,
+            Some(reason),
+            now_ms,
         );
-        self.bump_status_version();
     }
 
     pub fn record_connection_failed(&mut self, peer_id: &str, error_msg: String, now_ms: u64) {
@@ -1462,22 +1530,14 @@ impl RuntimeTelemetry {
             discovered.is_connected = self.active_connections.contains_key(peer_id);
         }
 
-        let existing_addr = self
-            .connection_states
-            .get(peer_id)
-            .and_then(|s| s.address.clone());
-
-        self.connection_states.insert(
-            peer_id.to_string(),
-            PeerConnectionAttemptInfo {
-                peer_id: peer_id.to_string(),
-                address: existing_addr,
-                state: PeerConnectionState::Failed,
-                last_error: Some(error_msg),
-                updated_at_ms: now_ms,
-            },
+        self.set_connection_attempt_stage(
+            peer_id,
+            PeerConnectionState::Failed,
+            DirectConnectionStage::DirectConnectionFailed,
+            None,
+            Some(error_msg),
+            now_ms,
         );
-        self.bump_status_version();
     }
 
     pub fn connected_peer_details(&self) -> Vec<ConnectedPeerInfo> {
@@ -1490,8 +1550,8 @@ impl RuntimeTelemetry {
                 connected_at_ms: conn.connected_at_ms,
                 duration_seconds: conn.connected_at.elapsed().as_secs(),
                 state: PeerConnectionState::Connected,
-                route_type: conn.route_type,
-                nat_traversal_state: conn.nat_traversal_state,
+                stage: DirectConnectionStage::ConnectedDirectly,
+                established_via_nat_punch: conn.established_via_nat_punch,
                 nat_diagnostics: conn.nat_diagnostics.clone(),
             })
             .collect()
@@ -1611,7 +1671,9 @@ mod tests {
         let peer_str = peer.to_string();
         let addr: Multiaddr = "/ip4/192.168.1.42/tcp/51000".parse().unwrap();
 
-        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000);
+        telemetry
+            .record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000)
+            .unwrap();
         telemetry.record_discovered_peers(
             vec![(peer, addr.clone())],
             None,
@@ -1635,7 +1697,9 @@ mod tests {
         let peer_str = peer.to_string();
         let addr: Multiaddr = "/ip4/192.168.1.42/tcp/51000".parse().unwrap();
 
-        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000);
+        telemetry
+            .record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1000)
+            .unwrap();
         telemetry.record_discovered_peers(vec![(peer, addr)], None, 1000, Duration::from_secs(18));
 
         assert!(telemetry.remove_discovered_peer(&peer_str));
@@ -1656,8 +1720,12 @@ mod tests {
             1000,
             Duration::from_secs(18),
         );
-        telemetry.record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1200);
-        telemetry.record_approved_connection(&peer_str, "conn-2", addr.to_string(), 1300);
+        telemetry
+            .record_approved_connection(&peer_str, "conn-1", addr.to_string(), 1200)
+            .unwrap();
+        telemetry
+            .record_approved_connection(&peer_str, "conn-2", addr.to_string(), 1300)
+            .unwrap();
 
         telemetry.record_connection_closed(&peer_str, "conn-unknown", 1, None, 1350);
         assert_eq!(
@@ -1884,6 +1952,7 @@ mod tests {
         telemetry.record_internet_discovered_peer(
             net_peer,
             vec![net_addr],
+            Vec::new(),
             PeerDiscoverySource::InternetDht,
             Some("local"),
             t0,
@@ -1917,7 +1986,7 @@ mod tests {
     }
 
     #[test]
-    fn autonat_rejects_private_ip_as_public_and_classifies_routes() {
+    fn autonat_rejects_private_ip_as_public_and_enforces_direct_only_telemetry() {
         let mut telemetry = RuntimeTelemetry::default();
         let local_id = sample_peer().to_string();
         let lan_addr: Multiaddr = "/ip4/192.168.1.2/tcp/55000".parse().unwrap();
@@ -1932,31 +2001,62 @@ mod tests {
         );
         assert_eq!(telemetry.reachability, InternetReachability::BehindNat);
 
-        let remote_peer = sample_peer().to_string();
-        telemetry.record_approved_connection(
-            &remote_peer,
-            "conn-relay",
-            "/ip4/198.51.100.10/tcp/4001/p2p/12D3KooWTestRelay/p2p-circuit".to_string(),
+        let nat_peer = sample_peer();
+        let signaling_addr: Multiaddr = format!(
+            "/ip4/198.51.100.10/tcp/4001/p2p/{}/p2p-circuit/p2p/{}",
+            sample_peer(),
+            nat_peer
+        )
+        .parse()
+        .unwrap();
+        telemetry.record_internet_discovered_peer(
+            nat_peer,
+            Vec::new(),
+            vec![signaling_addr],
+            PeerDiscoverySource::InternetDht,
+            Some(&local_id),
+            Instant::now(),
             1000,
+            Duration::from_secs(180),
         );
-        let details = telemetry.connected_peer_details();
-        assert_eq!(details[0].route_type, ConnectionRouteType::Relayed);
-        assert_eq!(
-            details[0].nat_traversal_state,
-            NatTraversalState::AttemptingHolePunch
-        );
+        let discovered = telemetry
+            .discovered_peers
+            .get(&nat_peer.to_string())
+            .unwrap();
+        assert!(discovered.addresses.is_empty());
+        assert!(discovered.nat_signaling_available);
+        assert!(telemetry.shareable_peer_addresses.is_empty());
 
-        telemetry.record_dcutr_upgrade(
-            &remote_peer,
-            "conn-direct",
-            Some("/ip4/203.0.113.20/tcp/45000".to_string()),
-            1500,
+        let remote_peer = nat_peer.to_string();
+        assert!(
+            telemetry
+                .record_approved_direct_connection(
+                    &remote_peer,
+                    "conn-relay",
+                    "/ip4/198.51.100.10/tcp/4001/p2p/12D3KooWTestRelay/p2p-circuit".to_string(),
+                    true,
+                    false,
+                    None,
+                    1000,
+                )
+                .is_err()
         );
-        let upgraded = telemetry.connected_peer_details();
-        assert_eq!(upgraded[0].route_type, ConnectionRouteType::UpgradedDirect);
-        assert_eq!(
-            upgraded[0].nat_traversal_state,
-            NatTraversalState::DirectEstablished
-        );
+        assert!(telemetry.active_connections.is_empty());
+
+        telemetry
+            .record_approved_direct_connection(
+                &remote_peer,
+                "conn-direct",
+                "/ip4/203.0.113.20/tcp/45000".to_string(),
+                false,
+                true,
+                Some("Direct TCP verified after DCUtR hole punch.".to_string()),
+                1500,
+            )
+            .unwrap();
+        let details = telemetry.connected_peer_details();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].stage, DirectConnectionStage::ConnectedDirectly);
+        assert!(details[0].established_via_nat_punch);
     }
 }

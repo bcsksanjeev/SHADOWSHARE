@@ -11,7 +11,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { getLocalIdentity } from "./services/identityService";
 import {
   acceptConnectionRequest,
-  configureInternetInfrastructure,
+  configureBootstrapPeers,
   connectToPeer,
   disableInternetConnectivity,
   disconnectFromPeer,
@@ -350,16 +350,13 @@ export function App() {
     }
   }, [commitNodeStatus]);
 
-  const handleConfigureInfrastructure = useCallback(
-    async (bootstrapAddrs: string[], relayAddrs: string[]) => {
+  const handleConfigureBootstrap = useCallback(
+    async (bootstrapAddrs: string[]) => {
       setNetworkActionBusy(true);
       setNetworkError(null);
       beginStatusMutation(syncTrackerRef.current);
       try {
-        const status = await configureInternetInfrastructure(
-          bootstrapAddrs,
-          relayAddrs,
-        );
+        const status = await configureBootstrapPeers(bootstrapAddrs);
         commitNodeStatus(status, { isMutation: true });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -618,7 +615,7 @@ export function App() {
             onStopDiscovery={handleStopDiscovery}
             onEnableInternet={handleEnableInternet}
             onDisableInternet={handleDisableInternet}
-            onConfigureInfrastructure={handleConfigureInfrastructure}
+            onConfigureBootstrap={handleConfigureBootstrap}
             onLookupInternetPeer={handleLookupInternetPeer}
             onRefreshInternet={handleRefreshInternet}
             onConnectPeer={handleConnectPeer}

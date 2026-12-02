@@ -5,7 +5,7 @@ mod transfer;
 
 use commands::identity::{create_local_identity, get_local_identity};
 use commands::network::{
-    accept_connection_request, configure_internet_infrastructure, connect_to_peer,
+    accept_connection_request, configure_bootstrap_peers, connect_to_peer,
     disable_internet_connectivity, disconnect_from_peer, enable_internet_connectivity,
     get_connected_peers, get_discovered_peers, get_network_node_status,
     get_pending_connection_requests, lookup_internet_peer, refresh_internet_connectivity,
@@ -58,7 +58,7 @@ pub fn run() {
             get_pending_connection_requests,
             accept_connection_request,
             reject_connection_request,
-            configure_internet_infrastructure,
+            configure_bootstrap_peers,
             enable_internet_connectivity,
             disable_internet_connectivity,
             lookup_internet_peer,

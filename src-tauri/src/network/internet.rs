@@ -11,7 +11,7 @@ pub const SHADOWSHARE_KAD_PROTOCOL: &str = "/shadowshare/kad/1.0.0";
 pub const INTERNET_PRESENCE_TTL_SECS: u64 = 180;
 pub const INTERNET_PEER_DISCOVERY_TTL_SECS: u64 = 300;
 const PRESENCE_RECORD_PREFIX: &str = "/shadowshare/peer/";
-const PRESENCE_SIGNING_DOMAIN: &[u8] = b"SHADOWSHARE-INTERNET-PRESENCE-V1:";
+const PRESENCE_SIGNING_DOMAIN: &[u8] = b"SHADOWSHARE-INTERNET-PRESENCE-V2:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLookupTarget {
@@ -19,11 +19,20 @@ pub enum PeerLookupTarget {
     Multiaddr { peer_id: PeerId, addr: Multiaddr },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPeerPresence {
+    pub direct_addrs: Vec<Multiaddr>,
+    pub signaling_addrs: Vec<Multiaddr>,
+    pub expires_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PresencePayload {
     peer_id: String,
-    addresses: Vec<String>,
+    direct_addresses: Vec<String>,
+    #[serde(default)]
+    nat_signaling_routes: Vec<String>,
     published_at_ms: u64,
     ttl_secs: u64,
 }
@@ -135,16 +144,23 @@ pub fn parse_infrastructure_multiaddr(raw: &str) -> Result<(PeerId, Multiaddr), 
     Ok((pid, addr))
 }
 
-/// Parses either a bare remote `PeerId` or a full `/p2p/<PeerId>` multiaddr (direct or `/p2p-circuit`).
+/// Parses either a bare remote `PeerId` or a direct `/p2p/<PeerId>` multiaddress.
+/// Rejects manual `/p2p-circuit` multiaddresses so application peers only use direct paths.
 pub fn parse_peer_lookup_target(raw: &str) -> Result<PeerLookupTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Enter a Peer ID or shareable multiaddress.".to_string());
+        return Err("Enter a Peer ID or shareable direct multiaddress.".to_string());
     }
     if trimmed.starts_with('/') {
         let addr: Multiaddr = trimmed
             .parse()
             .map_err(|e| format!("Invalid multiaddress '{trimmed}': {e}"))?;
+        if is_relayed_multiaddr(&addr) {
+            return Err(
+                "Relayed /p2p-circuit addresses cannot be used as direct peer targets. Look up the Peer ID so SHADOWSHARE can coordinate a direct connection or NAT hole punch."
+                    .to_string(),
+            );
+        }
         let mut peer_id: Option<PeerId> = None;
         for proto in addr.iter() {
             if let Protocol::P2p(pid) = proto {
@@ -162,12 +178,26 @@ pub fn parse_peer_lookup_target(raw: &str) -> Result<PeerLookupTarget, String> {
     }
 }
 
-/// Filters candidate local addresses for internet publication so private RFC 1918 LAN IPs
-/// and loopback addresses are never exposed in public DHT presence records.
-pub fn filter_public_and_relay_addrs(addrs: &[Multiaddr], local_peer_id: PeerId) -> Vec<Multiaddr> {
+/// Filters candidate direct public addresses so private RFC 1918 LAN IPs, loopback,
+/// and `/p2p-circuit` signaling routes are never exposed as direct internet endpoints.
+pub fn filter_public_direct_addrs(addrs: &[Multiaddr], local_peer_id: PeerId) -> Vec<Multiaddr> {
     let mut out = Vec::new();
     for addr in addrs {
-        if is_public_multiaddr(addr) || is_relayed_multiaddr(addr) {
+        if !is_relayed_multiaddr(addr) && is_public_multiaddr(addr) {
+            let full = ensure_peer_p2p_suffix(addr, local_peer_id);
+            if !out.contains(&full) {
+                out.push(full);
+            }
+        }
+    }
+    out
+}
+
+/// Filters ephemeral `/p2p-circuit` addresses published strictly for DCUtR NAT traversal signaling.
+pub fn filter_signaling_addrs(addrs: &[Multiaddr], local_peer_id: PeerId) -> Vec<Multiaddr> {
+    let mut out = Vec::new();
+    for addr in addrs {
+        if is_relayed_multiaddr(addr) {
             let full = ensure_peer_p2p_suffix(addr, local_peer_id);
             if !out.contains(&full) {
                 out.push(full);
@@ -196,7 +226,8 @@ fn canonical_presence_sign_bytes(payload: &PresencePayload) -> Result<Vec<u8>, S
     Ok(buf)
 }
 
-/// Signs our public/relayed multiaddresses with the node's Ed25519 keypair for DHT storage.
+/// Signs our direct public multiaddresses and optional NAT-traversal signaling hints
+/// with the node's Ed25519 keypair for DHT storage.
 pub fn sign_peer_presence(
     keypair: &Keypair,
     addresses: &[Multiaddr],
@@ -204,10 +235,12 @@ pub fn sign_peer_presence(
     now_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let local_peer_id = keypair.public().to_peer_id();
-    let safe_addrs = filter_public_and_relay_addrs(addresses, local_peer_id);
+    let direct_addrs = filter_public_direct_addrs(addresses, local_peer_id);
+    let signaling_addrs = filter_signaling_addrs(addresses, local_peer_id);
     let payload = PresencePayload {
         peer_id: local_peer_id.to_string(),
-        addresses: safe_addrs.into_iter().map(|a| a.to_string()).collect(),
+        direct_addresses: direct_addrs.into_iter().map(|a| a.to_string()).collect(),
+        nat_signaling_routes: signaling_addrs.into_iter().map(|a| a.to_string()).collect(),
         published_at_ms: now_ms,
         ttl_secs,
     };
@@ -223,12 +256,13 @@ pub fn sign_peer_presence(
     serde_json::to_vec(&envelope).map_err(|e| format!("Failed encoding presence envelope: {e}"))
 }
 
-/// Verifies a DHT presence record's Ed25519 signature, PeerId ownership, TTL expiration, and safe addresses.
+/// Verifies a DHT presence record's Ed25519 signature, PeerId ownership, TTL expiration,
+/// and separates direct public addresses from ephemeral DCUtR NAT signaling hints.
 pub fn verify_peer_presence(
     expected_peer_id: &PeerId,
     raw_bytes: &[u8],
     now_ms: u64,
-) -> Result<(Vec<Multiaddr>, u64), String> {
+) -> Result<VerifiedPeerPresence, String> {
     let envelope: SignedPresenceEnvelope = serde_json::from_slice(raw_bytes)
         .map_err(|e| format!("Invalid internet presence record format: {e}"))?;
 
@@ -255,25 +289,42 @@ pub fn verify_peer_presence(
         return Err("Presence record has expired.".to_string());
     }
 
-    let mut parsed_addrs = Vec::new();
-    for raw_addr in &envelope.payload.addresses {
+    let mut direct_addrs = Vec::new();
+    for raw_addr in &envelope.payload.direct_addresses {
         if let Ok(ma) = raw_addr.parse::<Multiaddr>() {
-            if is_public_multiaddr(&ma) || is_relayed_multiaddr(&ma) {
+            if !is_relayed_multiaddr(&ma) && is_public_multiaddr(&ma) {
                 let normalized = ensure_peer_p2p_suffix(&ma, *expected_peer_id);
-                if !parsed_addrs.contains(&normalized) {
-                    parsed_addrs.push(normalized);
+                if !direct_addrs.contains(&normalized) {
+                    direct_addrs.push(normalized);
                 }
             }
         }
     }
 
-    if parsed_addrs.is_empty() {
+    let mut signaling_addrs = Vec::new();
+    for raw_addr in &envelope.payload.nat_signaling_routes {
+        if let Ok(ma) = raw_addr.parse::<Multiaddr>() {
+            if is_relayed_multiaddr(&ma) {
+                let normalized = ensure_peer_p2p_suffix(&ma, *expected_peer_id);
+                if !signaling_addrs.contains(&normalized) {
+                    signaling_addrs.push(normalized);
+                }
+            }
+        }
+    }
+
+    if direct_addrs.is_empty() && signaling_addrs.is_empty() {
         return Err(
-            "Presence record contained no routable internet or relay addresses.".to_string(),
+            "Presence record contained no routable direct addresses or NAT traversal signaling hints."
+                .to_string(),
         );
     }
 
-    Ok((parsed_addrs, expires_at_ms))
+    Ok(VerifiedPeerPresence {
+        direct_addrs,
+        signaling_addrs,
+        expires_at_ms,
+    })
 }
 
 #[cfg(test)]
@@ -317,11 +368,20 @@ mod tests {
         let bytes =
             sign_peer_presence(&keypair, &[lan, public_addr, relay_addr], 120, 1_000_000).unwrap();
 
-        let (verified_addrs, expires) = verify_peer_presence(&peer_id, &bytes, 1_050_000).unwrap();
-        assert_eq!(expires, 1_120_000);
-        assert_eq!(verified_addrs.len(), 2);
+        let verified = verify_peer_presence(&peer_id, &bytes, 1_050_000).unwrap();
+        assert_eq!(verified.expires_at_ms, 1_120_000);
+        assert_eq!(verified.direct_addrs.len(), 1);
+        assert_eq!(verified.signaling_addrs.len(), 1);
         assert!(
-            verified_addrs
+            verified
+                .direct_addrs
+                .iter()
+                .all(|a| !is_relayed_multiaddr(a))
+        );
+        assert!(verified.signaling_addrs.iter().all(is_relayed_multiaddr));
+        assert!(
+            verified
+                .direct_addrs
                 .iter()
                 .all(|a| !a.to_string().contains("192.168."))
         );
@@ -335,13 +395,13 @@ mod tests {
 
         // Tampered payload must fail signature verification
         let mut tampered: SignedPresenceEnvelope = serde_json::from_slice(&bytes).unwrap();
-        tampered.payload.addresses[0] = "/ip4/139.59.10.99/tcp/50000".to_string();
+        tampered.payload.direct_addresses[0] = "/ip4/139.59.10.99/tcp/50000".to_string();
         let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
         assert!(verify_peer_presence(&peer_id, &tampered_bytes, 1_050_000).is_err());
     }
 
     #[test]
-    fn parses_peer_lookup_targets_and_infrastructure_addrs() {
+    fn parses_peer_lookup_targets_and_rejects_manual_circuit_addrs() {
         let pid = PeerId::random();
         assert_eq!(
             parse_peer_lookup_target(&pid.to_string()).unwrap(),
@@ -352,6 +412,10 @@ mod tests {
             PeerLookupTarget::Multiaddr { peer_id, .. } => assert_eq!(peer_id, pid),
             _ => panic!("expected multiaddr target"),
         }
+        let manual_circuit = format!(
+            "/ip4/203.0.113.1/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit/p2p/{pid}"
+        );
+        assert!(parse_peer_lookup_target(&manual_circuit).is_err());
         assert!(parse_infrastructure_multiaddr("/ip4/203.0.113.1/tcp/4001").is_err());
         assert!(parse_infrastructure_multiaddr(&full).is_ok());
     }

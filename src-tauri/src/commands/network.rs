@@ -116,19 +116,17 @@ pub async fn reject_connection_request(
     network.reject_connection_request(&request_id).await
 }
 
-/// Configures community/self-hosted bootstrap and Circuit Relay v2 multiaddresses.
+/// Configures optional community/self-hosted bootstrap multiaddresses for DHT, AutoNAT,
+/// and ephemeral DCUtR NAT traversal signaling.
 #[tauri::command]
-pub async fn configure_internet_infrastructure(
+pub async fn configure_bootstrap_peers(
     bootstrap_addrs: Vec<String>,
-    relay_addrs: Vec<String>,
     network: State<'_, NetworkManager>,
 ) -> Result<NetworkNodeStatus, String> {
-    network
-        .configure_internet_infrastructure(bootstrap_addrs, relay_addrs)
-        .await
+    network.configure_bootstrap_peers(bootstrap_addrs).await
 }
 
-/// Enables Internet-wide P2P connectivity (AutoNAT, Kademlia DHT, DCUtR, Circuit Relay v2).
+/// Enables Internet-wide Direct P2P connectivity (AutoNAT, Kademlia DHT, DCUtR hole punching).
 #[tauri::command]
 pub async fn enable_internet_connectivity(
     network: State<'_, NetworkManager>,
@@ -147,7 +145,7 @@ pub async fn disable_internet_connectivity(
     network.disable_internet_connectivity().await
 }
 
-/// Looks up a remote peer by Peer ID (signed Kademlia DHT) or shareable multiaddress.
+/// Looks up a remote peer by Peer ID (signed Kademlia DHT) or direct `/p2p/<PeerId>` multiaddress.
 #[tauri::command]
 pub async fn lookup_internet_peer(
     target: String,
@@ -156,7 +154,7 @@ pub async fn lookup_internet_peer(
     network.lookup_internet_peer(&target).await
 }
 
-/// Refreshes internet bootstrap connections, relay reservations, and signed DHT presence.
+/// Refreshes bootstrap connections, AutoNAT reachability probes, and signed DHT presence.
 #[tauri::command]
 pub async fn refresh_internet_connectivity(
     network: State<'_, NetworkManager>,

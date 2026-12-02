@@ -5,10 +5,9 @@ import { StatusBadge } from "../components/common/StatusBadge";
 import type { PublicIdentityInfo } from "../types/identity";
 import type { NavSectionId } from "../types/navigation";
 import type {
-  ConnectionRouteType,
+  DirectConnectionStage,
   InfrastructureStatus,
   InternetReachability,
-  NatTraversalState,
   NetworkNodeStatus,
   PeerConnectionAttemptInfo,
   PeerConnectionState,
@@ -27,10 +26,7 @@ interface NetworkExplorerPageProps {
   onStopDiscovery: () => void;
   onEnableInternet: () => void;
   onDisableInternet: () => void;
-  onConfigureInfrastructure: (
-    bootstrapAddrs: string[],
-    relayAddrs: string[],
-  ) => Promise<void>;
+  onConfigureBootstrap: (bootstrapAddrs: string[]) => Promise<void>;
   onLookupInternetPeer: (target: string) => Promise<void>;
   onRefreshInternet: () => void;
   onConnectPeer: (peerId: string) => void;
@@ -51,22 +47,6 @@ function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${mins}m ${secs}s`;
-}
-
-function connectionTone(
-  state: PeerConnectionState,
-): "neutral" | "gold" | "purple" {
-  switch (state) {
-    case "Connected":
-      return "purple";
-    case "Connecting":
-    case "PendingApproval":
-    case "Rejected":
-    case "Failed":
-      return "gold";
-    default:
-      return "neutral";
-  }
 }
 
 function connectionLabel(state: PeerConnectionState): string {
@@ -101,34 +81,51 @@ function reachabilityTone(
   }
 }
 
-function routeTypeLabel(route?: ConnectionRouteType): string {
-  switch (route) {
-    case "UpgradedDirect":
-      return "Direct P2P (DCUtR Hole-Punched)";
-    case "Relayed":
-      return "Relayed (Circuit Relay v2)";
+function connectionStageLabel(stage?: DirectConnectionStage): string {
+  switch (stage) {
+    case "DiscoveringPeer":
+      return "Discovering Peer";
+    case "CheckingReachability":
+      return "Checking Reachability";
+    case "AttemptingDirectConnection":
+      return "Attempting Direct Connection";
+    case "CoordinatingNatTraversal":
+      return "Coordinating NAT Traversal";
+    case "EstablishingDirectConnection":
+      return "Establishing Direct Connection";
+    case "WaitingForPeerApproval":
+      return "Waiting for Peer Approval";
+    case "ConnectedDirectly":
+      return "Connected Directly";
+    case "DirectConnectionFailed":
+      return "Direct Connection Failed";
     default:
-      return "Direct P2P";
+      return "Ready";
   }
 }
 
-function routeTypeTone(
-  route?: ConnectionRouteType,
+function stageBadgeTone(
+  stage?: DirectConnectionStage,
+  fallbackState?: PeerConnectionState,
 ): "neutral" | "gold" | "purple" {
-  return route === "Relayed" ? "gold" : "purple";
-}
-
-function natTraversalLabel(state?: NatTraversalState): string {
-  switch (state) {
-    case "AttemptingHolePunch":
-      return "Attempting DCUtR hole punch";
-    case "DirectEstablished":
-      return "Direct P2P verified";
-    case "HolePunchFailedFallbackRelay":
-      return "Hole punch unavailable — Relay active";
-    default:
-      return "Direct transport";
+  if (stage === "ConnectedDirectly" || fallbackState === "Connected") {
+    return "purple";
   }
+  if (
+    stage === "CheckingReachability" ||
+    stage === "AttemptingDirectConnection" ||
+    stage === "CoordinatingNatTraversal" ||
+    stage === "EstablishingDirectConnection" ||
+    stage === "WaitingForPeerApproval" ||
+    stage === "DirectConnectionFailed" ||
+    fallbackState === "Connecting" ||
+    fallbackState === "PendingApproval" ||
+    fallbackState === "Rejected" ||
+    fallbackState === "Failed"
+  ) {
+    return "gold";
+  }
+  return "neutral";
 }
 
 function discoverySourceLabel(source?: PeerDiscoverySource): string {
@@ -137,8 +134,6 @@ function discoverySourceLabel(source?: PeerDiscoverySource): string {
       return "Internet DHT (Signed)";
     case "Manual":
       return "Manual / Direct Addr";
-    case "RelayDirectory":
-      return "Relay Circuit";
     default:
       return "LAN mDNS";
   }
@@ -151,7 +146,6 @@ function discoverySourceTone(
     case "InternetDht":
       return "purple";
     case "Manual":
-    case "RelayDirectory":
       return "gold";
     default:
       return "neutral";
@@ -162,7 +156,6 @@ function infraStatusTone(
   status: InfrastructureStatus,
 ): "neutral" | "gold" | "purple" {
   switch (status) {
-    case "Reserved":
     case "Connected":
       return "purple";
     case "Connecting":
@@ -197,7 +190,7 @@ export function NetworkExplorerPage({
   onStopDiscovery,
   onEnableInternet,
   onDisableInternet,
-  onConfigureInfrastructure,
+  onConfigureBootstrap,
   onLookupInternetPeer,
   onRefreshInternet,
   onConnectPeer,
@@ -208,19 +201,22 @@ export function NetworkExplorerPage({
   const [copiedShareAddr, setCopiedShareAddr] = useState<string | null>(null);
   const [lookupInput, setLookupInput] = useState("");
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
-  const [showInfraConfig, setShowInfraConfig] = useState(false);
+  const [showBootstrapConfig, setShowBootstrapConfig] = useState(false);
   const [bootstrapDraft, setBootstrapDraft] = useState("");
-  const [relayDraft, setRelayDraft] = useState("");
-  const [infraSavedNote, setInfraSavedNote] = useState<string | null>(null);
+  const [bootstrapSavedNote, setBootstrapSavedNote] = useState<string | null>(
+    null,
+  );
 
   const isRunning = nodeStatus?.state === "Running";
   const isListening = Boolean(nodeStatus?.isListening);
   const discoveryActive = nodeStatus?.discoveryState === "Active";
   const internetStatus = nodeStatus?.internetStatus;
   const internetEnabled = Boolean(internetStatus?.enabled);
-  const reservedRelaysCount =
-    internetStatus?.relayPeers.filter((r) => r.status === "Reserved").length ??
-    0;
+  const connectedBootstrapCount =
+    internetStatus?.bootstrapPeers.filter((b) => b.status === "Connected")
+      .length ?? 0;
+  const signalingReadyCount =
+    internetStatus?.bootstrapPeers.filter((b) => b.signalingReady).length ?? 0;
   const identityReady = Boolean(identityInfo?.created);
   const discoveredPeers = nodeStatus?.discoveredPeers ?? [];
   const connectedPeers = nodeStatus?.connectedPeerDetails ?? [];
@@ -235,11 +231,10 @@ export function NetworkExplorerPage({
     null;
 
   useEffect(() => {
-    if (!showInfraConfig && internetStatus) {
+    if (!showBootstrapConfig && internetStatus) {
       setBootstrapDraft(internetStatus.configuredBootstrapAddrs.join("\n"));
-      setRelayDraft(internetStatus.configuredRelayAddrs.join("\n"));
     }
-  }, [showInfraConfig, internetStatus]);
+  }, [showBootstrapConfig, internetStatus]);
 
   const handleCopyText = async (
     value: string,
@@ -263,31 +258,27 @@ export function NetworkExplorerPage({
       await onLookupInternetPeer(trimmed);
       setLookupInput("");
       setLookupMessage(
-        "Peer resolved and added to Discovered Peers. Click Connect below when ready.",
+        "Peer resolved and added to Discovered Peers. Click Connect Direct below when ready.",
       );
     } catch (err) {
       setLookupMessage(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleSaveInfra = async (e: React.FormEvent) => {
+  const handleSaveBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
-    setInfraSavedNote(null);
+    setBootstrapSavedNote(null);
     const bootLines = bootstrapDraft
       .split(/\r?\n|,/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const relayLines = relayDraft
-      .split(/\r?\n|,/)
-      .map((s) => s.trim())
-      .filter(Boolean);
     try {
-      await onConfigureInfrastructure(bootLines, relayLines);
-      setInfraSavedNote(
-        "Infrastructure multiaddresses saved cleanly. Enable or Refresh Internet P2P to connect.",
+      await onConfigureBootstrap(bootLines);
+      setBootstrapSavedNote(
+        "Bootstrap peer list saved cleanly. Enable or Refresh Internet P2P to connect.",
       );
     } catch (err) {
-      setInfraSavedNote(err instanceof Error ? err.message : String(err));
+      setBootstrapSavedNote(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -522,10 +513,10 @@ export function NetworkExplorerPage({
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Internet-Wide P2P Connectivity (DHT • AutoNAT • DCUtR • Relay v2)</h2>
+            <h2 className="card-title">Internet-Wide Direct P2P Connectivity (DHT • AutoNAT • DCUtR)</h2>
             <p className="card-description">
-              Connect across separate internet networks without central servers. Attempts Direct P2P
-              &amp; DCUtR hole-punching first; falls back to Noise-encrypted Circuit Relay v2 only when NAT blocks direct traffic.
+              Connect directly peer-to-peer across separate internet networks without central storage or relayed transfers.
+              Attempts direct TCP first, using ephemeral DCUtR NAT hole-punching signaling only when needed.
             </p>
           </div>
 
@@ -569,9 +560,9 @@ export function NetworkExplorerPage({
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => setShowInfraConfig((v) => !v)}
+              onClick={() => setShowBootstrapConfig((v) => !v)}
             >
-              {showInfraConfig ? "Hide Bootstrap / Relay" : "Configure Bootstrap / Relay"}
+              {showBootstrapConfig ? "Hide Bootstrap Peers" : "Configure Bootstrap Peers"}
             </button>
           </div>
         </div>
@@ -588,16 +579,22 @@ export function NetworkExplorerPage({
             label={internetEnabled ? "Internet P2P: Active" : "Internet P2P: Off"}
             tone={internetEnabled ? "purple" : "neutral"}
           />
+          {internetEnabled ? (
+            <StatusBadge
+              label={`Stage: ${connectionStageLabel(internetStatus?.stage)}`}
+              tone={stageBadgeTone(internetStatus?.stage)}
+            />
+          ) : null}
           <StatusBadge
             label={`Reachability: ${reachabilityLabel(internetStatus?.reachability ?? "Unknown")}`}
             tone={reachabilityTone(internetStatus?.reachability ?? "Unknown")}
           />
           <StatusBadge
-            label={`Relays Reserved: ${reservedRelaysCount}/${internetStatus?.configuredRelayAddrs.length ?? 0}`}
+            label={`Bootstrap Helpers: ${connectedBootstrapCount}/${internetStatus?.configuredBootstrapAddrs.length ?? 0}${signalingReadyCount > 0 ? ` (${signalingReadyCount} DCUtR Signaling Ready)` : ""}`}
             tone={
-              reservedRelaysCount > 0
+              connectedBootstrapCount > 0
                 ? "purple"
-                : (internetStatus?.configuredRelayAddrs.length ?? 0) > 0
+                : (internetStatus?.configuredBootstrapAddrs.length ?? 0) > 0
                   ? "gold"
                   : "neutral"
             }
@@ -610,7 +607,7 @@ export function NetworkExplorerPage({
 
         <div className="info-list" style={{ marginBottom: 16 }}>
           <div className="info-row">
-            <span className="info-key">Shareable Peer Addresses (copy &amp; send out-of-band)</span>
+            <span className="info-key">Shareable Direct Addresses (if publicly reachable)</span>
             <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
               {internetStatus && internetStatus.shareablePeerAddresses.length > 0 ? (
                 internetStatus.shareablePeerAddresses.map((addr) => (
@@ -631,8 +628,8 @@ export function NetworkExplorerPage({
               ) : (
                 <span className="info-value">
                   {internetEnabled
-                    ? "Waiting for public IP or Circuit Relay v2 reservation..."
-                    : "Enable Internet P2P (with a reachable relay or public IP) to mint shareable addresses"}
+                    ? "Behind NAT or probing public IP — share your Peer ID above for DHT + DCUtR hole punching"
+                    : "Enable Internet P2P to probe reachability and publish your signed DHT presence"}
                 </span>
               )}
             </div>
@@ -666,18 +663,18 @@ export function NetworkExplorerPage({
             borderRadius: "var(--radius-sm)",
             border: "1px solid var(--border-subtle)",
             backgroundColor: "rgba(17, 17, 24, 0.55)",
-            marginBottom: showInfraConfig ? 14 : 0,
+            marginBottom: showBootstrapConfig ? 14 : 0,
           }}
         >
           <span className="info-key" style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-            Find Remote Internet Peer (Peer ID via Signed DHT or Full Shareable Multiaddr)
+            Find Remote Internet Peer (Peer ID via Signed DHT or Direct Multiaddress)
           </span>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input
               type="text"
               value={lookupInput}
               onChange={(e) => setLookupInput(e.target.value)}
-              placeholder="e.g. 12D3KooW... or /ip4/.../tcp/4001/p2p/<Relay>/p2p-circuit/p2p/<Peer>"
+              placeholder="e.g. 12D3KooW... or /ip4/<PublicIP>/tcp/<Port>/p2p/<PeerId>"
               style={{ ...fieldInputStyle, flex: "1 1 320px" }}
               disabled={!isRunning || networkActionBusy}
             />
@@ -701,9 +698,9 @@ export function NetworkExplorerPage({
           ) : null}
         </form>
 
-        {showInfraConfig ? (
+        {showBootstrapConfig ? (
           <form
-            onSubmit={handleSaveInfra}
+            onSubmit={handleSaveBootstrap}
             style={{
               display: "flex",
               flexDirection: "column",
@@ -716,46 +713,37 @@ export function NetworkExplorerPage({
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span className="info-key" style={{ color: "var(--gold-main)", fontWeight: 600 }}>
-                Community / Self-Hosted Infrastructure Multiaddresses (must end with `/p2p/&lt;PeerId&gt;`)
+                Optional Bootstrap Peers (Kademlia DHT, AutoNAT &amp; Ephemeral DCUtR Signaling)
               </span>
               <span className="card-description" style={{ marginTop: 0 }}>
-                Relays only forward Noise-encrypted frames and never store file bytes or bypass Peer ID approval.
+                Bootstrap helpers assist peer discovery and hole-punch coordination only. All file transfers and sessions remain strictly direct P2P.
               </span>
             </div>
 
-            <div className="two-col-grid">
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label className="info-key">Bootstrap Peers (Kademlia DHT / AutoNAT)</label>
-                <textarea
-                  rows={3}
-                  value={bootstrapDraft}
-                  onChange={(e) => setBootstrapDraft(e.target.value)}
-                  placeholder="/ip4/<VPS_IP>/tcp/4001/p2p/<RelayPeerId>"
-                  style={{ ...fieldInputStyle, resize: "vertical" }}
-                />
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label className="info-key">Circuit Relay v2 Peers (Fallback NAT Traversal)</label>
-                <textarea
-                  rows={3}
-                  value={relayDraft}
-                  onChange={(e) => setRelayDraft(e.target.value)}
-                  placeholder="/ip4/<VPS_IP>/tcp/4001/p2p/<RelayPeerId>"
-                  style={{ ...fieldInputStyle, resize: "vertical" }}
-                />
-              </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label className="info-key">Bootstrap Multiaddresses (one per line, must end with `/p2p/&lt;PeerId&gt;`)</label>
+              <textarea
+                rows={3}
+                value={bootstrapDraft}
+                onChange={(e) => setBootstrapDraft(e.target.value)}
+                placeholder="/ip4/<PublicHostOrIP>/tcp/4001/p2p/<BootstrapPeerId>"
+                style={{ ...fieldInputStyle, resize: "vertical" }}
+              />
             </div>
 
-            {internetStatus && (internetStatus.bootstrapPeers.length > 0 || internetStatus.relayPeers.length > 0) ? (
+            {internetStatus && internetStatus.bootstrapPeers.length > 0 ? (
               <div className="info-list">
-                {internetStatus.relayPeers.map((relay) => (
-                  <div key={`relay-${relay.peerId}`} className="info-row">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <StatusBadge label={`Relay: ${relay.status}`} tone={infraStatusTone(relay.status)} />
-                      <span className="info-value" style={{ wordBreak: "break-all" }}>{relay.address}</span>
+                {internetStatus.bootstrapPeers.map((boot) => (
+                  <div key={`boot-${boot.peerId}`} className="info-row">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <StatusBadge label={`Bootstrap: ${boot.status}`} tone={infraStatusTone(boot.status)} />
+                      {boot.signalingReady ? (
+                        <StatusBadge label="DCUtR Signaling Ready" tone="purple" />
+                      ) : null}
+                      <span className="info-value" style={{ wordBreak: "break-all" }}>{boot.address}</span>
                     </div>
                     <span className="card-description" style={{ marginTop: 0 }}>
-                      {relay.lastError ?? (relay.reservedCircuitAddr ? "Reservation active" : "Configured")}
+                      {boot.lastError ?? (boot.signalingReady ? "DHT + AutoNAT + DCUtR Signaling active" : boot.status)}
                     </span>
                   </div>
                 ))}
@@ -764,10 +752,10 @@ export function NetworkExplorerPage({
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
               <span className="card-description" style={{ color: "var(--gold-main)", marginTop: 0 }}>
-                {infraSavedNote ?? "You can run `cargo run --bin shadowshare-relay` on a cheap Linux VPS or set SHADOWSHARE_RELAY_PEERS."}
+                {bootstrapSavedNote ?? "You can run a lightweight helper node (`cargo run --bin shadowshare-relay`) or set SHADOWSHARE_BOOTSTRAP_PEERS."}
               </span>
               <button type="submit" className="btn btn-primary" disabled={networkActionBusy}>
-                Save Infrastructure Config
+                Save Bootstrap Peers
               </button>
             </div>
           </form>
@@ -777,9 +765,9 @@ export function NetworkExplorerPage({
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Connected Peers (Authenticated)</h2>
+            <h2 className="card-title">Connected Peers (Authenticated Direct P2P)</h2>
             <p className="card-description">
-              Active TCP + Noise + Yamux sessions verified against each remote
+              Active direct TCP + Noise + Yamux sessions verified against each remote
               peer&apos;s Ed25519 Peer ID.
             </p>
           </div>
@@ -793,7 +781,7 @@ export function NetworkExplorerPage({
           <EmptyState
             icon={<NetworkIcon />}
             title="No peers connected"
-            description="Select a discovered peer below and click Connect to establish an authenticated Noise session."
+            description="Select a discovered peer below and click Connect Direct to establish an authenticated Noise session."
           />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -824,18 +812,21 @@ export function NetworkExplorerPage({
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
                     >
-                      <StatusBadge label="Connected" tone="purple" />
+                      <StatusBadge label="Connected Directly" tone="purple" />
                       <StatusBadge
-                        label={routeTypeLabel(peer.routeType)}
-                        tone={routeTypeTone(peer.routeType)}
+                        label={
+                          peer.establishedViaNatPunch
+                            ? "Direct TCP (DCUtR NAT Hole-Punched)"
+                            : "Direct TCP"
+                        }
+                        tone="purple"
                       />
                       <span
                         className="card-description"
                         style={{ marginTop: 0 }}
                       >
                         Duration: {formatDuration(peer.durationSeconds)} •{" "}
-                        {peer.connectionIds.length} link(s) •{" "}
-                        {natTraversalLabel(peer.natTraversalState)}
+                        {peer.connectionIds.length} link(s)
                       </span>
                     </div>
 
@@ -877,7 +868,7 @@ export function NetworkExplorerPage({
                       </span>
                     </div>
                     <div className="info-row">
-                      <span className="info-key">Remote Multiaddress</span>
+                      <span className="info-key">Direct Remote Multiaddress</span>
                       <span
                         className="info-value"
                         style={{
@@ -911,7 +902,7 @@ export function NetworkExplorerPage({
             <h2 className="card-title">Discovered Peers (LAN &amp; Internet)</h2>
             <p className="card-description">
               SHADOWSHARE installations discovered via local mDNS, signed Kademlia DHT records,
-              or shareable Peer ID / multiaddr lookup. A discovered peer is never trusted until you connect &amp; approve.
+              or direct Peer ID / multiaddr lookup. A discovered peer is never trusted until you connect &amp; approve.
             </p>
           </div>
           <StatusBadge
@@ -926,7 +917,7 @@ export function NetworkExplorerPage({
             title="No peers discovered yet"
             description={
               discoveryActive || internetEnabled
-                ? "Listening for peers via enabled discovery channels. On LAN ensure multicast Wi-Fi is open; across the internet use Peer ID / Shareable Address lookup above."
+                ? "Listening for peers via enabled discovery channels. On LAN ensure multicast Wi-Fi is open; across the internet use Peer ID / Direct Address lookup above."
                 : "Enable Local Network Discovery (LAN mDNS) or Internet P2P above to start discovering SHADOWSHARE peers."
             }
           />
@@ -940,12 +931,22 @@ export function NetworkExplorerPage({
                 : isLocallyConnecting
                   ? "Connecting"
                   : attempt?.state ?? "Disconnected";
+              const effectiveStage = peer.isConnected
+                ? "ConnectedDirectly"
+                : isLocallyConnecting && !attempt?.stage
+                  ? "AttemptingDirectConnection"
+                  : attempt?.stage;
+              const stageDisplay = effectiveStage
+                ? connectionStageLabel(effectiveStage)
+                : connectionLabel(effectiveState);
               const peerError =
                 effectiveState === "Failed" ||
                 effectiveState === "Rejected" ||
                 effectiveState === "Disconnected"
                   ? attempt?.lastError
                   : null;
+              const canDialPeer =
+                peer.addresses.length > 0 || Boolean(peer.natSignalingAvailable);
 
               return (
                 <div
@@ -973,8 +974,8 @@ export function NetworkExplorerPage({
                       style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
                     >
                       <StatusBadge
-                        label={connectionLabel(effectiveState)}
-                        tone={connectionTone(effectiveState)}
+                        label={stageDisplay}
+                        tone={stageBadgeTone(effectiveStage, effectiveState)}
                       />
                       <StatusBadge
                         label={discoverySourceLabel(peer.discoverySource)}
@@ -982,11 +983,13 @@ export function NetworkExplorerPage({
                       />
                       <StatusBadge
                         label={
-                          peer.hasDirectAddress && peer.hasRelayedAddress
-                            ? "Direct + Relay"
-                            : peer.hasRelayedAddress
-                              ? "Relay Path"
-                              : "Direct Path"
+                          peer.addresses.length > 0
+                            ? peer.natSignalingAvailable
+                              ? "Direct TCP + DCUtR Ready"
+                              : "Direct TCP"
+                            : peer.natSignalingAvailable
+                              ? "DCUtR NAT Hole Punch Ready"
+                              : "Direct Unverified"
                         }
                         tone="neutral"
                       />
@@ -1030,14 +1033,14 @@ export function NetworkExplorerPage({
                             !isRunning ||
                             effectiveState === "Connecting" ||
                             effectiveState === "PendingApproval" ||
-                            peer.addresses.length === 0
+                            !canDialPeer
                           }
                         >
                           {effectiveState === "Connecting"
-                            ? "Connecting..."
+                            ? connectionStageLabel(effectiveStage)
                             : effectiveState === "PendingApproval"
-                              ? "Awaiting Approval..."
-                              : "Connect"}
+                              ? "Waiting for Peer Approval..."
+                              : "Connect Direct"}
                         </button>
                       )}
                     </div>
@@ -1067,7 +1070,7 @@ export function NetworkExplorerPage({
                       </span>
                     </div>
                     <div className="info-row">
-                      <span className="info-key">Advertised Multiaddresses</span>
+                      <span className="info-key">Direct Multiaddresses</span>
                       <span
                         className="info-value"
                         style={{
@@ -1076,7 +1079,11 @@ export function NetworkExplorerPage({
                           textAlign: "right",
                         }}
                       >
-                        {peer.addresses.join(" • ")}
+                        {peer.addresses.length > 0
+                          ? peer.addresses.join(" • ")
+                          : peer.natSignalingAvailable
+                            ? "Behind NAT — will negotiate direct TCP via ephemeral DCUtR NAT traversal"
+                            : "No direct address recorded"}
                       </span>
                     </div>
                   </div>

@@ -14,8 +14,10 @@ use libp2p_identity::Keypair;
 
 const SHADOWSHARE_KAD_PROTOCOL: &str = "/shadowshare/kad/1.0.0";
 const PRESENCE_TTL_SECS: u64 = 180;
-const DEFAULT_MAX_CIRCUIT_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB bounded circuit cap
-const DEFAULT_MAX_CIRCUIT_SECS: u64 = 15 * 60;
+// Strict signaling-only DCUtR caps: enough ONLY for Noise handshake + `/libp2p/dcutr`
+// Connect/Sync messages (~200 bytes). Physically blocks bulk file/session forwarding.
+const SIGNALING_MAX_CIRCUIT_BYTES: u64 = 32 * 1024; // 32 KiB max
+const SIGNALING_MAX_CIRCUIT_SECS: u64 = 20; // 20s ephemeral window
 
 #[derive(NetworkBehaviour)]
 #[allow(unreachable_code)]
@@ -57,12 +59,12 @@ fn load_or_generate_keypair(key_path: Option<&PathBuf>) -> Result<Keypair, Strin
 
 fn print_usage() {
     eprintln!(
-        "SHADOWSHARE Community Bootstrap + Circuit Relay v2 Server\n\
+        "SHADOWSHARE Bootstrap + AutoNAT + DCUtR Signaling Helper (Direct P2P Only — No File Forwarding)\n\
          Usage:\n\
-           shadowshare-relay [--listen <multiaddr>] [--external <multiaddr>] [--keypair <path>] [--max-circuit-bytes <bytes>]\n\
+           shadowshare-relay [--listen <multiaddr>] [--external <multiaddr>] [--keypair <path>] [--allow-private-autonat]\n\
          Defaults:\n\
            --listen /ip4/0.0.0.0/tcp/4001\n\
-           --max-circuit-bytes {DEFAULT_MAX_CIRCUIT_BYTES}"
+           Signaling caps: max {SIGNALING_MAX_CIRCUIT_BYTES} bytes, max {SIGNALING_MAX_CIRCUIT_SECS}s per circuit"
     );
 }
 
@@ -71,7 +73,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen_addr: String = "/ip4/0.0.0.0/tcp/4001".to_string();
     let mut external_addrs: Vec<Multiaddr> = Vec::new();
     let mut key_path: Option<PathBuf> = None;
-    let mut max_circuit_bytes = DEFAULT_MAX_CIRCUIT_BYTES;
     let mut allow_private_autonat = false;
 
     let mut args = env::args().skip(1);
@@ -88,10 +89,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 key_path = Some(PathBuf::from(
                     args.next().ok_or("Missing value for --keypair")?,
                 ));
-            }
-            "--max-circuit-bytes" => {
-                let raw = args.next().ok_or("Missing value for --max-circuit-bytes")?;
-                max_circuit_bytes = raw.parse()?;
             }
             "--allow-private-autonat" => {
                 allow_private_autonat = true;
@@ -111,8 +108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_peer_id = keypair.public().to_peer_id();
 
     let mut relay_config = relay::Config::default();
-    relay_config.max_circuit_bytes = max_circuit_bytes;
-    relay_config.max_circuit_duration = Duration::from_secs(DEFAULT_MAX_CIRCUIT_SECS);
+    relay_config.max_circuit_bytes = SIGNALING_MAX_CIRCUIT_BYTES;
+    relay_config.max_circuit_duration = Duration::from_secs(SIGNALING_MAX_CIRCUIT_SECS);
     relay_config.max_reservations = 256;
     relay_config.max_circuits = 64;
 
