@@ -1843,6 +1843,48 @@ impl NetworkManager {
         }
     }
 
+    /// Clears only completed/terminal historical transfer records matching `scope`
+    /// (`"today" | "last7Days" | "last30Days" | "all"`). Never removes active transfers
+    /// and never deletes files from disk.
+    pub async fn clear_transfer_history(
+        &self,
+        scope: &str,
+        cutoff_ms: Option<u64>,
+    ) -> Result<usize, String> {
+        let now_ms = current_epoch_ms();
+        let resolved_cutoff = match scope {
+            "today" => Some(cutoff_ms.unwrap_or_else(|| now_ms.saturating_sub(86_400_000))),
+            "last7Days" => Some(cutoff_ms.unwrap_or_else(|| now_ms.saturating_sub(7 * 86_400_000))),
+            "last30Days" => {
+                Some(cutoff_ms.unwrap_or_else(|| now_ms.saturating_sub(30 * 86_400_000)))
+            }
+            "all" => None,
+            other => return Err(format!("Unsupported history cleanup scope: {other}")),
+        };
+
+        let guard = self.inner.lock().await;
+        let mut tr = guard
+            .transfers
+            .lock()
+            .map_err(|_| "Transfer registry lock poisoned.".to_string())?;
+
+        if let Some(store) = &tr.history_store {
+            store.clear_terminal_records(resolved_cutoff)?;
+        }
+
+        let before = tr.records.len();
+        tr.records.retain(|_, rec| {
+            if !rec.status.is_terminal() {
+                return true;
+            }
+            match resolved_cutoff {
+                Some(cutoff) => rec.completed_at_ms.unwrap_or(rec.created_at_ms) < cutoff,
+                None => false,
+            }
+        });
+        Ok(before.saturating_sub(tr.records.len()))
+    }
+
     pub async fn stop(&self) -> NetworkNodeStatus {
         let stop_discovery_cmd = {
             let guard = self.inner.lock().await;
@@ -7108,6 +7150,87 @@ mod tests {
         node_b.stop().await;
         let _ = boot_stop.send(());
         let _ = boot_handle.await;
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn clear_transfer_history_never_deletes_files_or_active_transfers() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "shadowshare-clear-hist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let saved_path = test_dir.join("verified_download.txt");
+        std::fs::write(&saved_path, b"do not delete downloaded files").unwrap();
+
+        let manager = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            test_dir.clone(),
+            true,
+            Duration::from_millis(150),
+        );
+        let now_ms = current_epoch_ms();
+        {
+            let guard = manager.inner.lock().await;
+            let mut tr = guard.transfers.lock().unwrap();
+            let completed = TransferRecord {
+                transfer_id: "tx-done-recent".to_string(),
+                direction: TransferDirection::Inbound,
+                peer_id: "12D3KooWPeerA".to_string(),
+                file_name: "verified_download.txt".to_string(),
+                file_size: 28,
+                file_type: "TXT File".to_string(),
+                bytes_transferred: 28,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                sha256: Some("b".repeat(64)),
+                verification_status: VerificationStatus::Verified,
+                status: TransferStatus::Completed,
+                destination_path: Some(saved_path.to_string_lossy().to_string()),
+                error_reason: None,
+                created_at_ms: now_ms - 5_000,
+                completed_at_ms: Some(now_ms - 1_000),
+            };
+            let active = TransferRecord {
+                transfer_id: "tx-active-now".to_string(),
+                direction: TransferDirection::Inbound,
+                peer_id: "12D3KooWPeerB".to_string(),
+                file_name: "in_progress.bin".to_string(),
+                file_size: 10_000,
+                file_type: "BIN File".to_string(),
+                bytes_transferred: 2_500,
+                speed_bytes_per_sec: 1_024,
+                eta_seconds: Some(7),
+                sha256: None,
+                verification_status: VerificationStatus::Pending,
+                status: TransferStatus::Transferring,
+                destination_path: None,
+                error_reason: None,
+                created_at_ms: now_ms,
+                completed_at_ms: None,
+            };
+            tr.persist(&completed);
+            tr.records.insert(completed.transfer_id.clone(), completed);
+            tr.persist(&active);
+            tr.records.insert(active.transfer_id.clone(), active);
+        }
+
+        let removed = manager.clear_transfer_history("all", None).await.unwrap();
+        assert_eq!(removed, 1);
+
+        let snap = manager.get_transfers_state().await;
+        assert!(snap.completed_transfers.is_empty());
+        assert_eq!(snap.active_transfers.len(), 1);
+        assert_eq!(snap.active_transfers[0].transfer_id, "tx-active-now");
+        assert!(
+            saved_path.exists(),
+            "Clearing history must NEVER delete downloaded files from disk"
+        );
+
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

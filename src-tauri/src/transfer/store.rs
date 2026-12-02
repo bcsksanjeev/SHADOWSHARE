@@ -182,6 +182,31 @@ impl TransferHistoryStore {
         }
         Ok(records)
     }
+
+    /// Removes only terminal historical records (`Completed`, `Rejected`, `Cancelled`, `Failed`)
+    /// optionally bounded by `cutoff_ms` (`COALESCE(completed_at_ms, created_at_ms) >= cutoff_ms`).
+    /// Never removes active/pending records and never touches files on disk.
+    pub fn clear_terminal_records(&self, cutoff_ms: Option<u64>) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Transfer SQLite lock poisoned.".to_string())?;
+        let deleted = match cutoff_ms {
+            Some(cutoff) => conn.execute(
+                "DELETE FROM transfer_history
+                 WHERE status IN ('Completed', 'Rejected', 'Cancelled', 'Failed')
+                   AND COALESCE(completed_at_ms, created_at_ms) >= ?1",
+                params![cutoff as i64],
+            ),
+            None => conn.execute(
+                "DELETE FROM transfer_history
+                 WHERE status IN ('Completed', 'Rejected', 'Cancelled', 'Failed')",
+                [],
+            ),
+        }
+        .map_err(|e| format!("Failed to clear transfer history: {e}"))?;
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +241,73 @@ mod tests {
         assert_eq!(listed[0].transfer_id, "tx-100");
         assert_eq!(listed[0].verification_status, VerificationStatus::Verified);
         assert_eq!(listed[0].status, TransferStatus::Completed);
+    }
+
+    #[test]
+    fn clear_history_preserves_active_records_and_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shadowshare-hist-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let saved_file = temp_dir.join("kept_file.bin");
+        std::fs::write(&saved_file, b"important user payload").unwrap();
+
+        let store = TransferHistoryStore::open_in_memory().unwrap();
+        let mk = |id: &str, status: TransferStatus, ts: u64, dest: Option<String>| TransferRecord {
+            transfer_id: id.to_string(),
+            direction: TransferDirection::Inbound,
+            peer_id: "12D3KooWTestPeer".to_string(),
+            file_name: format!("{id}.bin"),
+            file_size: 1024,
+            file_type: "BIN File".to_string(),
+            bytes_transferred: 512,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+            sha256: None,
+            verification_status: VerificationStatus::Pending,
+            status,
+            destination_path: dest,
+            error_reason: None,
+            created_at_ms: ts,
+            completed_at_ms: if status.is_terminal() { Some(ts) } else { None },
+        };
+
+        store
+            .upsert_record(&mk("tx-old", TransferStatus::Completed, 1_000, None))
+            .unwrap();
+        store
+            .upsert_record(&mk(
+                "tx-recent",
+                TransferStatus::Completed,
+                10_000,
+                Some(saved_file.to_string_lossy().to_string()),
+            ))
+            .unwrap();
+        store
+            .upsert_record(&mk("tx-active", TransferStatus::Transferring, 12_000, None))
+            .unwrap();
+
+        // Clear only records since ts 5_000 -> removes tx-recent, keeps tx-old and tx-active
+        let removed_recent = store.clear_terminal_records(Some(5_000)).unwrap();
+        assert_eq!(removed_recent, 1);
+        let remaining = store.list_records(20).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|r| r.transfer_id == "tx-old"));
+        assert!(remaining.iter().any(|r| r.transfer_id == "tx-active"));
+        assert!(saved_file.exists(), "Downloaded file on disk must NEVER be deleted");
+
+        // Clear all terminal history -> removes tx-old, still preserves tx-active
+        let removed_all = store.clear_terminal_records(None).unwrap();
+        assert_eq!(removed_all, 1);
+        let after_all = store.list_records(20).unwrap();
+        assert_eq!(after_all.len(), 1);
+        assert_eq!(after_all[0].transfer_id, "tx-active");
+        assert!(saved_file.exists(), "Downloaded file on disk must NEVER be deleted");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

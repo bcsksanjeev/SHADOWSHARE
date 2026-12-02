@@ -33,6 +33,7 @@ if-addrs = "0.15"
 socket2 = { version = "0.5", features = ["all"] }
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
+librqbit = "9.1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

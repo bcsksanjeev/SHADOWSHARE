@@ -28,18 +28,34 @@ import {
 } from "./services/networkService";
 import { fetchAppRuntimeInfo } from "./services/systemService";
 import {
+  getTorrentsState,
+  inspectMagnetLink,
+  inspectTorrentFile,
+  pauseTorrent,
+  pickTorrentDestinationFolderNative,
+  pickTorrentFileNative,
+  removeTorrent,
+  resumeTorrent,
+  setTorrentSeedingEnabled,
+  startMagnetDownload,
+  startTorrentFileDownload,
+} from "./services/torrentService";
+import {
   acceptFileTransfer,
   cancelFileTransfer,
+  clearTransferHistory,
   getTransfersState,
   inspectLocalFiles,
   pickFilesNative,
   rejectFileTransfer,
   sendFileToPeer,
+  type HistoryCleanupScope,
 } from "./services/transferService";
 import type { PublicIdentityInfo } from "./types/identity";
 import type { NavSectionId } from "./types/navigation";
 import type { NetworkNodeStatus } from "./types/network";
 import type { AppRuntimeInfo } from "./types/system";
+import type { TorrentEngineSnapshot } from "./types/torrent";
 import type { LocalFileInfo, TransfersSnapshot } from "./types/transfer";
 import {
   applyNodeStatusUpdate,
@@ -58,14 +74,18 @@ export function App() {
   const [nodeStatus, setNodeStatus] = useState<NetworkNodeStatus | null>(null);
   const [transfersState, setTransfersState] =
     useState<TransfersSnapshot | null>(null);
+  const [torrentsState, setTorrentsState] =
+    useState<TorrentEngineSnapshot | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [transferActionBusy, setTransferActionBusy] = useState(false);
+  const [torrentActionBusy, setTorrentActionBusy] = useState(false);
   const [connectingPeerIds, setConnectingPeerIds] = useState<
     Record<string, boolean>
   >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [torrentError, setTorrentError] = useState<string | null>(null);
   const [highlightedTransferId, setHighlightedTransferId] = useState<string | null>(null);
   const notifiedRequestIds = useRef<Set<string>>(new Set());
   const notifiedTransferIds = useRef<Set<string>>(new Set());
@@ -138,6 +158,17 @@ export function App() {
         // Handled when running in Tauri WebView runtime
       });
 
+    getTorrentsState()
+      .then((snapshot) => {
+        if (mounted) {
+          setTorrentsState(snapshot);
+          setTorrentError(null);
+        }
+      })
+      .catch(() => {
+        // Handled when running in Tauri WebView runtime
+      });
+
     return () => {
       mounted = false;
     };
@@ -146,6 +177,7 @@ export function App() {
   const hasActiveTransfers =
     (transfersState?.pendingIncoming.length ?? 0) > 0 ||
     (transfersState?.activeTransfers.length ?? 0) > 0;
+  const hasTorrents = (torrentsState?.torrents.length ?? 0) > 0;
 
   // Poll uptime, listening addresses, discovered peers, pending approvals, and durations while running.
   useEffect(() => {
@@ -178,6 +210,27 @@ export function App() {
 
     return () => window.clearInterval(timer);
   }, [nodeStatus?.state, hasActiveTransfers]);
+
+  // Poll BitTorrent session progress, speed, peer counts, and piece verification.
+  useEffect(() => {
+    if (
+      !hasTorrents &&
+      activeSection !== "explore" &&
+      activeSection !== "downloads"
+    ) {
+      return;
+    }
+
+    const refresh = () => {
+      getTorrentsState()
+        .then((snapshot) => setTorrentsState(snapshot))
+        .catch(() => {});
+    };
+
+    refresh();
+    const timer = window.setInterval(refresh, 800);
+    return () => window.clearInterval(timer);
+  }, [hasTorrents, activeSection]);
 
   // Show an unobtrusive desktop notification when an incoming approval arrives in the background.
   useEffect(() => {
@@ -555,6 +608,122 @@ export function App() {
     }
   }, []);
 
+  const handleStartMagnetDownload = useCallback(
+    async (magnetUri: string, outputFolder?: string | null) => {
+      setTorrentActionBusy(true);
+      setTorrentError(null);
+      try {
+        await startMagnetDownload(magnetUri, outputFolder);
+        const snapshot = await getTorrentsState();
+        setTorrentsState(snapshot);
+        setActiveSection("downloads");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTorrentError(msg);
+        throw err;
+      } finally {
+        setTorrentActionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleStartTorrentFileDownload = useCallback(
+    async (filePath: string, outputFolder?: string | null) => {
+      setTorrentActionBusy(true);
+      setTorrentError(null);
+      try {
+        await startTorrentFileDownload(filePath, outputFolder);
+        const snapshot = await getTorrentsState();
+        setTorrentsState(snapshot);
+        setActiveSection("downloads");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTorrentError(msg);
+        throw err;
+      } finally {
+        setTorrentActionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handlePauseTorrent = useCallback(async (id: number) => {
+    setTorrentActionBusy(true);
+    setTorrentError(null);
+    try {
+      await pauseTorrent(id);
+      const snapshot = await getTorrentsState();
+      setTorrentsState(snapshot);
+    } catch (err) {
+      setTorrentError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTorrentActionBusy(false);
+    }
+  }, []);
+
+  const handleResumeTorrent = useCallback(async (id: number) => {
+    setTorrentActionBusy(true);
+    setTorrentError(null);
+    try {
+      await resumeTorrent(id);
+      const snapshot = await getTorrentsState();
+      setTorrentsState(snapshot);
+    } catch (err) {
+      setTorrentError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTorrentActionBusy(false);
+    }
+  }, []);
+
+  const handleRemoveTorrent = useCallback(
+    async (id: number, deleteFiles: boolean) => {
+      setTorrentActionBusy(true);
+      setTorrentError(null);
+      try {
+        await removeTorrent(id, deleteFiles);
+        const snapshot = await getTorrentsState();
+        setTorrentsState(snapshot);
+      } catch (err) {
+        setTorrentError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTorrentActionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleSetTorrentSeeding = useCallback(async (enabled: boolean) => {
+    setTorrentActionBusy(true);
+    setTorrentError(null);
+    try {
+      const snapshot = await setTorrentSeedingEnabled(enabled);
+      setTorrentsState(snapshot);
+    } catch (err) {
+      setTorrentError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTorrentActionBusy(false);
+    }
+  }, []);
+
+  const handleClearTransferHistory = useCallback(
+    async (scope: HistoryCleanupScope, cutoffMs?: number | null) => {
+      setTransferActionBusy(true);
+      setTransferError(null);
+      try {
+        await clearTransferHistory(scope, cutoffMs);
+        const snapshot = await getTransfersState();
+        setTransfersState(snapshot);
+      } catch (err) {
+        setTransferError(err instanceof Error ? err.message : String(err));
+        throw err;
+      } finally {
+        setTransferActionBusy(false);
+      }
+    },
+    [],
+  );
+
   const activePendingRequest = nodeStatus?.pendingConnectionRequests[0] ?? null;
   const activePendingTransfer = transfersState?.pendingIncoming[0] ?? null;
   const incomingQueueCount = transfersState?.pendingIncoming.length ?? 0;
@@ -584,10 +753,13 @@ export function App() {
           <SendFilesPage
             nodeStatus={nodeStatus}
             transfersState={transfersState}
+            torrentsState={torrentsState}
             networkActionBusy={networkActionBusy}
+            torrentActionBusy={torrentActionBusy}
             connectingPeerIds={connectingPeerIds}
             networkError={networkError}
             transferError={transferError}
+            torrentError={torrentError}
             onStartDiscovery={handleStartDiscovery}
             onStopDiscovery={handleStopDiscovery}
             onConnectPeer={handleConnectPeer}
@@ -595,6 +767,12 @@ export function App() {
             onPickFiles={handlePickFiles}
             onSendFile={handleSendFile}
             onCancelTransfer={handleCancelTransfer}
+            onInspectMagnet={inspectMagnetLink}
+            onPickTorrentFile={pickTorrentFileNative}
+            onInspectTorrentFile={inspectTorrentFile}
+            onPickTorrentDestination={pickTorrentDestinationFolderNative}
+            onStartMagnetDownload={handleStartMagnetDownload}
+            onStartTorrentFileDownload={handleStartTorrentFileDownload}
             onNavigate={handleSelectSection}
           />
         );
@@ -602,12 +780,20 @@ export function App() {
         return (
           <DownloadsPage
             transfersState={transfersState}
+            torrentsState={torrentsState}
             highlightedTransferId={highlightedTransferId}
             transferActionBusy={transferActionBusy}
+            torrentActionBusy={torrentActionBusy}
             transferError={transferError}
+            torrentError={torrentError}
             onAcceptIncoming={handleAcceptIncomingTransfer}
             onRejectIncoming={handleRejectIncomingTransfer}
             onCancelTransfer={handleCancelTransfer}
+            onPauseTorrent={handlePauseTorrent}
+            onResumeTorrent={handleResumeTorrent}
+            onRemoveTorrent={handleRemoveTorrent}
+            onSetTorrentSeeding={handleSetTorrentSeeding}
+            onClearHistory={handleClearTransferHistory}
             onNavigate={handleSelectSection}
           />
         );

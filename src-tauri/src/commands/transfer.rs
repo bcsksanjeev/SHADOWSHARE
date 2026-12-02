@@ -53,3 +53,14 @@ pub async fn get_transfers_state(
 ) -> Result<TransfersSnapshot, String> {
     Ok(network.get_transfers_state().await)
 }
+
+/// Clears completed/terminal historical transfer records matching `scope` without touching
+/// active transfers or files on disk.
+#[tauri::command]
+pub async fn clear_transfer_history(
+    scope: String,
+    cutoff_ms: Option<u64>,
+    network: State<'_, NetworkManager>,
+) -> Result<usize, String> {
+    network.clear_transfer_history(&scope, cutoff_ms).await
+}

@@ -15,6 +15,10 @@ import { inspectLocalFiles } from "../services/transferService";
 import type { NavSectionId } from "../types/navigation";
 import type { NetworkNodeStatus, PeerDiscoverySource } from "../types/network";
 import type {
+  TorrentEngineSnapshot,
+  TorrentMetadataPreview,
+} from "../types/torrent";
+import type {
   LocalFileInfo,
   TransferRecord,
   TransfersSnapshot,
@@ -36,10 +40,13 @@ import {
 interface SendFilesPageProps {
   nodeStatus: NetworkNodeStatus | null;
   transfersState: TransfersSnapshot | null;
+  torrentsState: TorrentEngineSnapshot | null;
   networkActionBusy: boolean;
+  torrentActionBusy: boolean;
   connectingPeerIds: Record<string, boolean>;
   networkError: string | null;
   transferError: string | null;
+  torrentError: string | null;
   onStartDiscovery: () => void;
   onStopDiscovery: () => void;
   onConnectPeer: (peerId: string) => void;
@@ -47,6 +54,18 @@ interface SendFilesPageProps {
   onPickFiles: () => Promise<LocalFileInfo[]>;
   onSendFile: (peerId: string, filePath: string) => Promise<void>;
   onCancelTransfer: (transferId: string) => Promise<void>;
+  onInspectMagnet: (magnetUri: string) => Promise<TorrentMetadataPreview>;
+  onPickTorrentFile: () => Promise<string | null>;
+  onInspectTorrentFile: (filePath: string) => Promise<TorrentMetadataPreview>;
+  onPickTorrentDestination: () => Promise<string | null>;
+  onStartMagnetDownload: (
+    magnetUri: string,
+    outputFolder?: string | null,
+  ) => Promise<void>;
+  onStartTorrentFileDownload: (
+    filePath: string,
+    outputFolder?: string | null,
+  ) => Promise<void>;
   onNavigate: (section: NavSectionId) => void;
 }
 
@@ -55,10 +74,10 @@ type ExploreViewMode = "overview" | "local";
 const GLOBAL_SWARM_CAPABILITIES = [
   "Worldwide peer-to-peer sharing",
   "Magnet links",
-  ".torrent files",
-  "Multi-peer downloading",
-  "Piece verification",
-  "Seeding",
+  "Torrent files",
+  "Downloading from multiple peers",
+  "File verification",
+  "Sharing",
 ];
 
 const LOCAL_SHARING_HIGHLIGHTS = [
@@ -101,10 +120,13 @@ function describeDeviceOrigin(source?: PeerDiscoverySource): string {
 export function SendFilesPage({
   nodeStatus,
   transfersState,
+  torrentsState,
   networkActionBusy,
+  torrentActionBusy,
   connectingPeerIds,
   networkError,
   transferError,
+  torrentError,
   onStartDiscovery,
   onStopDiscovery,
   onConnectPeer,
@@ -112,10 +134,32 @@ export function SendFilesPage({
   onPickFiles,
   onSendFile,
   onCancelTransfer,
+  onInspectMagnet,
+  onPickTorrentFile,
+  onInspectTorrentFile,
+  onPickTorrentDestination,
+  onStartMagnetDownload,
+  onStartTorrentFileDownload,
   onNavigate,
 }: SendFilesPageProps) {
   const [viewMode, setViewMode] = useState<ExploreViewMode>("overview");
   const [showLocalModal, setShowLocalModal] = useState(false);
+
+  // Stage 5A Global BitTorrent modals & metadata preview state
+  const [showMagnetModal, setShowMagnetModal] = useState(false);
+  const [magnetInput, setMagnetInput] = useState("");
+  const [magnetPreview, setMagnetPreview] =
+    useState<TorrentMetadataPreview | null>(null);
+  const [torrentFilePath, setTorrentFilePath] = useState<string | null>(null);
+  const [torrentFilePreview, setTorrentFilePreview] =
+    useState<TorrentMetadataPreview | null>(null);
+  const [torrentDestFolder, setTorrentDestFolder] = useState<string | null>(
+    null,
+  );
+  const [torrentModalError, setTorrentModalError] = useState<string | null>(
+    null,
+  );
+  const [inspectingTorrent, setInspectingTorrent] = useState(false);
 
   const connectedPeers = useMemo(
     () => nodeStatus?.connectedPeerDetails ?? [],
@@ -299,7 +343,83 @@ export function SendFilesPage({
   );
 
   const anySending = Object.keys(sendingPaths).length > 0;
-  const displayedError = localError ?? transferError ?? networkError;
+  const displayedError =
+    localError ?? transferError ?? networkError ?? torrentError;
+
+  const activeTorrentCount = torrentsState?.torrents.length ?? 0;
+
+  const handleOpenMagnetModal = () => {
+    setMagnetInput("");
+    setMagnetPreview(null);
+    setTorrentDestFolder(null);
+    setTorrentModalError(null);
+    setShowMagnetModal(true);
+  };
+
+  const handleValidateMagnet = async () => {
+    setInspectingTorrent(true);
+    setTorrentModalError(null);
+    try {
+      const preview = await onInspectMagnet(magnetInput);
+      setMagnetPreview(preview);
+    } catch (err) {
+      setMagnetPreview(null);
+      setTorrentModalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInspectingTorrent(false);
+    }
+  };
+
+  const handleConfirmMagnetDownload = async () => {
+    setTorrentModalError(null);
+    try {
+      await onStartMagnetDownload(magnetInput, torrentDestFolder);
+      setShowMagnetModal(false);
+    } catch (err) {
+      setTorrentModalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenTorrentFile = async () => {
+    setTorrentModalError(null);
+    setLocalError(null);
+    try {
+      const picked = await onPickTorrentFile();
+      if (!picked) return;
+      setInspectingTorrent(true);
+      const preview = await onInspectTorrentFile(picked);
+      setTorrentFilePath(picked);
+      setTorrentFilePreview(preview);
+      setTorrentDestFolder(null);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInspectingTorrent(false);
+    }
+  };
+
+  const handleConfirmTorrentFileDownload = async () => {
+    if (!torrentFilePath) return;
+    setTorrentModalError(null);
+    try {
+      await onStartTorrentFileDownload(torrentFilePath, torrentDestFolder);
+      setTorrentFilePreview(null);
+      setTorrentFilePath(null);
+    } catch (err) {
+      setTorrentModalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChooseTorrentDestination = async () => {
+    try {
+      const picked = await onPickTorrentDestination();
+      if (picked) {
+        setTorrentDestFolder(picked);
+      }
+    } catch (err) {
+      setTorrentModalError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const enterLocalWorkspace = () => {
     setShowLocalModal(false);
@@ -326,12 +446,19 @@ export function SendFilesPage({
           >
             <div className="explore-global-hero-top">
               <div>
-                <StatusBadge label="Primary Ecosystem · Engine Pending" tone="gold" />
+                <StatusBadge
+                  label={
+                    activeTorrentCount > 0
+                      ? `Global P2P Active · ${activeTorrentCount} Download${activeTorrentCount === 1 ? "" : "s"}`
+                      : "Global P2P Ready"
+                  }
+                  tone="purple"
+                />
                 <h2 className="explore-global-title">Global P2P Sharing</h2>
                 <p className="explore-global-subtitle">
-                  Share and download across a worldwide decentralized swarm with
-                  magnet links, .torrent files, verified pieces, and direct
-                  peer-to-peer seeding.
+                  Share and download across a worldwide decentralized network
+                  using magnet links, torrent files, automatic file
+                  verification, and direct peer sharing.
                 </p>
               </div>
 
@@ -379,40 +506,42 @@ export function SendFilesPage({
             <div className="explore-swarm-actions">
               <button
                 type="button"
-                className="home-action-tile is-unavailable"
-                disabled
-                title="Magnet link downloads will activate once the BitTorrent backend is implemented"
+                className="home-action-tile is-gold"
+                onClick={handleOpenMagnetModal}
               >
                 <div className="home-action-head">
                   <span className="home-action-icon" aria-hidden="true">
                     <ExploreIcon />
                   </span>
-                  <span className="home-action-tag">Engine Pending</span>
+                  <span className="home-action-tag">Ready</span>
                 </div>
                 <div>
                   <div className="home-action-title">Add Magnet Link</div>
                   <div className="home-action-desc">
-                    Start a multi-peer swarm download from a magnet URI.
+                    Download from multiple peers using a magnet link.
                   </div>
                 </div>
               </button>
 
               <button
                 type="button"
-                className="home-action-tile is-unavailable"
-                disabled
-                title=".torrent support will activate once the BitTorrent backend is implemented"
+                className="home-action-tile"
+                disabled={inspectingTorrent}
+                onClick={() => void handleOpenTorrentFile()}
               >
                 <div className="home-action-head">
                   <span className="home-action-icon" aria-hidden="true">
                     <DownloadsIcon />
                   </span>
-                  <span className="home-action-tag">Engine Pending</span>
+                  <span className="home-action-tag">
+                    {inspectingTorrent ? "Reading..." : "Ready"}
+                  </span>
                 </div>
                 <div>
-                  <div className="home-action-title">Open .torrent File</div>
+                  <div className="home-action-title">Open Torrent File</div>
                   <div className="home-action-desc">
-                    Load torrent metadata and verify pieces as they arrive.
+                    Select a torrent file and verify downloaded files
+                    automatically.
                   </div>
                 </div>
               </button>
@@ -421,7 +550,7 @@ export function SendFilesPage({
                 type="button"
                 className="home-action-tile is-unavailable"
                 disabled
-                title="Torrent creation will activate once the BitTorrent backend is implemented"
+                title="Torrent creation will be added in an upcoming stage"
               >
                 <div className="home-action-head">
                   <span className="home-action-icon" aria-hidden="true">
@@ -432,7 +561,7 @@ export function SendFilesPage({
                 <div>
                   <div className="home-action-title">Create Torrent</div>
                   <div className="home-action-desc">
-                    Package files and seed directly to peers worldwide.
+                    Package files and share directly with peers worldwide.
                   </div>
                 </div>
               </button>
@@ -1292,6 +1421,383 @@ export function SendFilesPage({
                 onClick={enterLocalWorkspace}
               >
                 Open Local Sharing Workspace
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Add Magnet Link Modal */}
+      {showMagnetModal ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="magnet-modal-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 995,
+            backgroundColor: "rgba(6, 6, 10, 0.78)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              width: "100%",
+              maxWidth: 560,
+              borderColor: "var(--gold-border)",
+              background:
+                "linear-gradient(160deg, rgba(24, 24, 34, 0.98) 0%, rgba(15, 15, 22, 0.99) 100%)",
+              boxShadow: "0 20px 60px rgba(0, 0, 0, 0.68)",
+            }}
+          >
+            <div className="card-header">
+              <div>
+                <h2
+                  id="magnet-modal-title"
+                  className="card-title"
+                  style={{
+                    fontFamily: "var(--font-serif)",
+                    letterSpacing: "0.04em",
+                    color: "var(--text-ivory)",
+                  }}
+                >
+                  Add Magnet Link
+                </h2>
+                <p className="card-description">
+                  Paste a magnet link, choose your download folder, and start
+                  downloading from peers.
+                </p>
+              </div>
+              <StatusBadge label="Global P2P" tone="purple" />
+            </div>
+
+            {torrentModalError ? (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: "9px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--gold-border)",
+                  backgroundColor: "var(--gold-wash)",
+                  color: "var(--gold-main)",
+                  fontSize: 12.5,
+                }}
+              >
+                {torrentModalError}
+              </div>
+            ) : null}
+
+            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              <input
+                type="text"
+                aria-label="Magnet URI"
+                placeholder="magnet:?xt=urn:btih:..."
+                value={magnetInput}
+                onChange={(e) => {
+                  setMagnetInput(e.target.value);
+                  setMagnetPreview(null);
+                }}
+                style={{
+                  flex: 1,
+                  padding: "9px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--border-default)",
+                  backgroundColor: "var(--bg-elevated)",
+                  color: "var(--text-primary)",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 12,
+                  outline: "none",
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={inspectingTorrent || !magnetInput.trim()}
+                onClick={() => void handleValidateMagnet()}
+              >
+                {inspectingTorrent ? "Checking..." : "Preview"}
+              </button>
+            </div>
+
+            {magnetPreview ? (
+              <div className="info-list" style={{ marginBottom: 14 }}>
+                <div className="info-row">
+                  <span className="info-key">Download Name</span>
+                  <span
+                    className="info-value"
+                    style={{ color: "var(--text-ivory)" }}
+                  >
+                    {magnetPreview.name}
+                  </span>
+                </div>
+                <div className="info-row">
+                  <span className="info-key">File Details</span>
+                  <StatusBadge
+                    label="Fetches automatically from peers"
+                    tone="neutral"
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            <div
+              className="info-row"
+              style={{
+                marginBottom: 16,
+                paddingTop: 10,
+                borderTop: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div className="info-key">Save Location</div>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-ivory)",
+                    wordBreak: "break-all",
+                    marginTop: 2,
+                  }}
+                >
+                  {torrentDestFolder ??
+                    torrentsState?.defaultDownloadDir ??
+                    "Default Downloads\\ShadowShare\\Torrents"}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "6px 10px", fontSize: 12, flexShrink: 0 }}
+                onClick={() => void handleChooseTorrentDestination()}
+              >
+                Change Folder
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 10,
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowMagnetModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={torrentActionBusy || !magnetInput.trim()}
+                onClick={() => void handleConfirmMagnetDownload()}
+              >
+                {torrentActionBusy ? "Starting..." : "Start Download"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Open .torrent File Preview Modal */}
+      {torrentFilePreview ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="torrent-file-modal-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 995,
+            backgroundColor: "rgba(6, 6, 10, 0.78)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              width: "100%",
+              maxWidth: 580,
+              borderColor: "var(--gold-border)",
+              background:
+                "linear-gradient(160deg, rgba(24, 24, 34, 0.98) 0%, rgba(15, 15, 22, 0.99) 100%)",
+              boxShadow: "0 20px 60px rgba(0, 0, 0, 0.68)",
+            }}
+          >
+            <div className="card-header">
+              <div>
+                <h2
+                  id="torrent-file-modal-title"
+                  className="card-title"
+                  style={{
+                    fontFamily: "var(--font-serif)",
+                    letterSpacing: "0.04em",
+                    color: "var(--text-ivory)",
+                  }}
+                >
+                  Confirm Torrent Download
+                </h2>
+                <p className="card-description">
+                  Review verified .torrent metadata and select a destination
+                  folder.
+                </p>
+              </div>
+              <StatusBadge
+                label={formatBytes(torrentFilePreview.totalSizeBytes)}
+                tone="purple"
+              />
+            </div>
+
+            {torrentModalError ? (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: "9px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--gold-border)",
+                  backgroundColor: "var(--gold-wash)",
+                  color: "var(--gold-main)",
+                  fontSize: 12.5,
+                }}
+              >
+                {torrentModalError}
+              </div>
+            ) : null}
+
+            <div className="info-list" style={{ marginBottom: 14 }}>
+              <div className="info-row">
+                <span className="info-key">Name</span>
+                <span
+                  className="info-value"
+                  style={{ color: "var(--gold-main)", fontWeight: 600 }}
+                >
+                  {torrentFilePreview.name}
+                </span>
+              </div>
+              <div className="info-row">
+                <span className="info-key">Info Hash</span>
+                <span className="info-value" style={{ userSelect: "text" }}>
+                  {torrentFilePreview.infoHash}
+                </span>
+              </div>
+              <div className="info-row">
+                <span className="info-key">Files</span>
+                <span className="info-value">
+                  {torrentFilePreview.files.length} item(s) ·{" "}
+                  {formatBytes(torrentFilePreview.totalSizeBytes)}
+                </span>
+              </div>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 150,
+                overflowY: "auto",
+                padding: 10,
+                borderRadius: "var(--radius-sm)",
+                backgroundColor: "rgba(12, 12, 18, 0.72)",
+                border: "1px solid var(--border-subtle)",
+                marginBottom: 14,
+              }}
+            >
+              {torrentFilePreview.files.map((f) => (
+                <div
+                  key={f.index}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    fontSize: 12,
+                    padding: "4px 0",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {f.relativePath}
+                  </span>
+                  <span style={{ flexShrink: 0 }}>
+                    {formatBytes(f.sizeBytes)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div
+              className="info-row"
+              style={{
+                marginBottom: 16,
+                paddingTop: 10,
+                borderTop: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div className="info-key">Save Location</div>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-ivory)",
+                    wordBreak: "break-all",
+                    marginTop: 2,
+                  }}
+                >
+                  {torrentDestFolder ??
+                    torrentsState?.defaultDownloadDir ??
+                    "Default Downloads\\ShadowShare\\Torrents"}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "6px 10px", fontSize: 12, flexShrink: 0 }}
+                onClick={() => void handleChooseTorrentDestination()}
+              >
+                Change Folder
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 10,
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setTorrentFilePreview(null);
+                  setTorrentFilePath(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={torrentActionBusy}
+                onClick={() => void handleConfirmTorrentFileDownload()}
+              >
+                {torrentActionBusy ? "Starting..." : "Start Download"}
               </button>
             </div>
           </div>

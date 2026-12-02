@@ -1,6 +1,7 @@
 mod commands;
 mod identity;
 mod network;
+mod torrent;
 mod transfer;
 
 use commands::identity::{create_local_identity, get_local_identity};
@@ -13,12 +14,18 @@ use commands::network::{
     stop_local_network_discovery, stop_network_node,
 };
 use commands::system::get_app_runtime_info;
+use commands::torrent::{
+    get_torrents_state, inspect_magnet_link, inspect_torrent_file, pause_torrent,
+    remove_torrent, resume_torrent, set_torrent_seeding_enabled, start_magnet_download,
+    start_torrent_file_download,
+};
 use commands::transfer::{
-    accept_file_transfer, cancel_file_transfer, get_transfers_state, inspect_local_files,
-    reject_file_transfer, send_file_to_peer,
+    accept_file_transfer, cancel_file_transfer, clear_transfer_history, get_transfers_state,
+    inspect_local_files, reject_file_transfer, send_file_to_peer,
 };
 use network::node::NetworkManager;
 use tauri::Manager;
+use torrent::manager::TorrentManager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -26,6 +33,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(NetworkManager::new())
+        .manage(TorrentManager::new())
         .setup(|app| {
             let download_dir = app
                 .path()
@@ -37,9 +45,27 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("ShadowShareData"));
             let db_path = app_data_dir.join("shadowshare_transfers.db");
+            let torrent_download_dir = download_dir.join("Torrents");
+            let torrent_persist_dir = app_data_dir.join("torrent_session");
 
             let manager = app.state::<NetworkManager>();
             tauri::async_runtime::block_on(manager.configure_storage(download_dir, db_path));
+
+            let torrent_manager = app.state::<TorrentManager>();
+            let has_persisted_session = torrent_persist_dir.exists()
+                && std::fs::read_dir(&torrent_persist_dir)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false);
+            tauri::async_runtime::block_on(
+                torrent_manager.configure_storage(torrent_download_dir, torrent_persist_dir),
+            );
+            if has_persisted_session {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let tm = app_handle.state::<TorrentManager>();
+                    let _ = tm.initialize_session().await;
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -69,6 +95,16 @@ pub fn run() {
             reject_file_transfer,
             cancel_file_transfer,
             get_transfers_state,
+            clear_transfer_history,
+            get_torrents_state,
+            inspect_magnet_link,
+            inspect_torrent_file,
+            start_magnet_download,
+            start_torrent_file_download,
+            pause_torrent,
+            resume_torrent,
+            remove_torrent,
+            set_torrent_seeding_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

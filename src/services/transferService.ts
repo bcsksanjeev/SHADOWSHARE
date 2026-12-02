@@ -61,7 +61,20 @@ export async function cancelFileTransfer(
   return invoke<TransferRecord>("cancel_file_transfer", { transferId });
 }
 
+export type HistoryCleanupScope = "today" | "last7Days" | "last30Days" | "all";
+
 export async function getTransfersState(): Promise<TransfersSnapshot> {
   ensureTauriRuntime();
   return invoke<TransfersSnapshot>("get_transfers_state");
+}
+
+export async function clearTransferHistory(
+  scope: HistoryCleanupScope,
+  cutoffMs?: number | null,
+): Promise<number> {
+  ensureTauriRuntime();
+  return invoke<number>("clear_transfer_history", {
+    scope,
+    cutoffMs: cutoffMs ?? null,
+  });
 }
