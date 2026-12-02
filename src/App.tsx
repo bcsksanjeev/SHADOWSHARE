@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "./components/layout/AppShell";
 import { ConnectionApprovalModal } from "./components/network/ConnectionApprovalModal";
 import { IncomingTransferModal } from "./components/transfer/IncomingTransferModal";
+import { ChannelsPage } from "./pages/ChannelsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DownloadsPage } from "./pages/DownloadsPage";
-import { NetworkExplorerPage } from "./pages/NetworkExplorerPage";
+import { MessagesPage } from "./pages/MessagesPage";
 import { PrivateRoomsPage } from "./pages/PrivateRoomsPage";
 import { SendFilesPage } from "./pages/SendFilesPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -48,7 +49,7 @@ import {
 } from "./utils/networkSync";
 
 export function App() {
-  const [activeSection, setActiveSection] = useState<NavSectionId>("dashboard");
+  const [activeSection, setActiveSection] = useState<NavSectionId>("home");
   const [runtimeInfo, setRuntimeInfo] = useState<AppRuntimeInfo | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [identityInfo, setIdentityInfo] = useState<PublicIdentityInfo | null>(
@@ -560,28 +561,37 @@ export function App() {
 
   const renderSection = () => {
     switch (activeSection) {
-      case "dashboard":
+      case "home":
         return (
           <DashboardPage
             runtimeInfo={runtimeInfo}
             runtimeError={runtimeError}
             identityInfo={identityInfo}
             nodeStatus={nodeStatus}
+            transfersState={transfersState}
             networkActionBusy={networkActionBusy}
             networkError={networkError}
             onStartNode={handleStartNode}
             onStopNode={handleStopNode}
             onStartDiscovery={handleStartDiscovery}
             onStopDiscovery={handleStopDiscovery}
+            onCancelTransfer={handleCancelTransfer}
             onNavigate={handleSelectSection}
           />
         );
-      case "send":
+      case "explore":
         return (
           <SendFilesPage
             nodeStatus={nodeStatus}
             transfersState={transfersState}
+            networkActionBusy={networkActionBusy}
+            connectingPeerIds={connectingPeerIds}
+            networkError={networkError}
             transferError={transferError}
+            onStartDiscovery={handleStartDiscovery}
+            onStopDiscovery={handleStopDiscovery}
+            onConnectPeer={handleConnectPeer}
+            onDisconnectPeer={handleDisconnectPeer}
             onPickFiles={handlePickFiles}
             onSendFile={handleSendFile}
             onCancelTransfer={handleCancelTransfer}
@@ -601,14 +611,24 @@ export function App() {
             onNavigate={handleSelectSection}
           />
         );
-      case "network":
+      case "messages":
+        return <MessagesPage onNavigate={handleSelectSection} />;
+      case "rooms":
+        return <PrivateRoomsPage onNavigate={handleSelectSection} />;
+      case "channels":
+        return <ChannelsPage onNavigate={handleSelectSection} />;
+      case "diagnostics":
+      case "settings":
         return (
-          <NetworkExplorerPage
-            identityInfo={identityInfo}
+          <SettingsPage
+            initialTab={activeSection === "diagnostics" ? "advanced" : "general"}
+            runtimeInfo={runtimeInfo}
             nodeStatus={nodeStatus}
+            transfersState={transfersState}
             networkActionBusy={networkActionBusy}
             connectingPeerIds={connectingPeerIds}
             networkError={networkError}
+            onIdentityUpdated={setIdentityInfo}
             onStartNode={handleStartNode}
             onStopNode={handleStopNode}
             onStartDiscovery={handleStartDiscovery}
@@ -623,15 +643,6 @@ export function App() {
             onNavigate={handleSelectSection}
           />
         );
-      case "rooms":
-        return <PrivateRoomsPage onNavigate={handleSelectSection} />;
-      case "settings":
-        return (
-          <SettingsPage
-            runtimeInfo={runtimeInfo}
-            onIdentityUpdated={setIdentityInfo}
-          />
-        );
     }
   };
 
@@ -639,8 +650,9 @@ export function App() {
     <AppShell
       activeSection={activeSection}
       onSelectSection={handleSelectSection}
-      appVersion={runtimeInfo?.version ?? "0.1.0"}
+      identityInfo={identityInfo}
       nodeStatus={nodeStatus}
+      transfersState={transfersState}
     >
       {renderSection()}
       {activePendingRequest ? (

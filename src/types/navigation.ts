@@ -1,10 +1,12 @@
 export type NavSectionId =
-  | "dashboard"
-  | "send"
+  | "home"
+  | "explore"
   | "downloads"
-  | "network"
+  | "messages"
   | "rooms"
-  | "settings";
+  | "channels"
+  | "settings"
+  | "diagnostics";
 
 export interface NavItem {
   id: NavSectionId;

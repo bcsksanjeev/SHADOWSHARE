@@ -11,10 +11,11 @@
   --border-default: rgba(198, 204, 218, 0.14);
   --border-strong: rgba(198, 204, 218, 0.24);
 
-  /* Silver & slate typography */
-  --text-primary: #e8eaef;
-  --text-secondary: #a1a7b8;
-  --text-muted: #686e80;
+  /* Silver, warm ivory & slate typography */
+  --text-ivory: #f3efe6;
+  --text-primary: #eceaf0;
+  --text-secondary: #a4a9ba;
+  --text-muted: #6e7487;
 
   /* Deep purple primary accent */
   --purple-deep: #4c338a;
@@ -39,7 +40,8 @@
   --radius-md: 10px;
   --radius-lg: 14px;
   --sidebar-width: 248px;
-  --topbar-height: 64px;
+  --topbar-height: 66px;
+  --activity-bar-height: 36px;
 
   /* Shadows */
   --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.36);

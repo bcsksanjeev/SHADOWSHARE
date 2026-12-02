@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { EmptyState } from "../components/common/EmptyState";
-import { DownloadsIcon } from "../components/common/Icons";
+import { DownloadsIcon, SearchIcon } from "../components/common/Icons";
 import { StatusBadge } from "../components/common/StatusBadge";
 import type { NavSectionId } from "../types/navigation";
 import type { TransferRecord, TransfersSnapshot } from "../types/transfer";
@@ -18,7 +18,13 @@ import {
   summarizeTransferCounts,
 } from "../utils/transferUi";
 
-type HistoryFilter = "All" | "Completed" | "Rejected" | "Cancelled" | "Failed";
+type DownloadFilter =
+  | "All"
+  | "Downloading"
+  | "Completed"
+  | "Seeding"
+  | "Paused"
+  | "Failed";
 
 interface DownloadsPageProps {
   transfersState: TransfersSnapshot | null;
@@ -47,6 +53,19 @@ function statusTone(tx: TransferRecord): "neutral" | "gold" | "purple" {
   }
 }
 
+function verificationLabel(status: TransferRecord["verificationStatus"]): string {
+  switch (status) {
+    case "Verified":
+      return "Verified (SHA-256)";
+    case "Failed":
+      return "Verification Failed";
+    case "Pending":
+      return "Verifying...";
+    default:
+      return "Not Applicable";
+  }
+}
+
 function verificationTone(
   status: TransferRecord["verificationStatus"],
 ): "neutral" | "gold" | "purple" {
@@ -70,13 +89,13 @@ export function DownloadsPage({
   onCancelTransfer,
   onNavigate,
 }: DownloadsPageProps) {
-  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("All");
+  const [filter, setFilter] = useState<DownloadFilter>("All");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const pendingIncoming = transfersState?.pendingIncoming ?? [];
   const activeTransfers = transfersState?.activeTransfers ?? [];
   const completedTransfers = transfersState?.completedTransfers ?? [];
-  const downloadDir = transfersState?.downloadDir ?? "Not configured";
-  const dbStatus = transfersState?.historyDbStatus ?? "Initializing...";
+  const downloadDir = transfersState?.downloadDir ?? "Default Downloads folder";
 
   const counts = useMemo(
     () =>
@@ -88,68 +107,125 @@ export function DownloadsPage({
     [pendingIncoming, activeTransfers, completedTransfers],
   );
 
-  const filteredHistory = useMemo(() => {
-    if (historyFilter === "All") return completedTransfers;
+  const failedCount = counts.failed + counts.rejected + counts.cancelled;
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const matchesSearch = (fileName: string, peerId: string) => {
+    if (!normalizedQuery) return true;
+    return (
+      fileName.toLowerCase().includes(normalizedQuery) ||
+      peerId.toLowerCase().includes(normalizedQuery)
+    );
+  };
+
+  const visiblePending = useMemo(() => {
+    if (filter !== "All" && filter !== "Downloading") return [];
+    return pendingIncoming.filter((req) =>
+      matchesSearch(req.fileName, req.peerId),
+    );
+  }, [pendingIncoming, filter, normalizedQuery]);
+
+  const visibleActive = useMemo(() => {
+    if (filter !== "All" && filter !== "Downloading") return [];
+    return activeTransfers.filter((tx) =>
+      matchesSearch(tx.fileName, tx.peerId),
+    );
+  }, [activeTransfers, filter, normalizedQuery]);
+
+  const visibleHistory = useMemo(() => {
+    if (filter === "Downloading" || filter === "Seeding" || filter === "Paused") {
+      return [];
+    }
     return completedTransfers.filter((tx) => {
-      if (historyFilter === "Completed") return isTransferVisiblyCompleted(tx);
-      return tx.status === historyFilter;
+      if (!matchesSearch(tx.fileName, tx.peerId)) return false;
+      if (filter === "Completed") return isTransferVisiblyCompleted(tx);
+      if (filter === "Failed") return !isTransferVisiblyCompleted(tx);
+      return true;
     });
-  }, [completedTransfers, historyFilter]);
+  }, [completedTransfers, filter, normalizedQuery]);
+
+  const filterTabs: Array<{ id: DownloadFilter; label: string; count: number }> = [
+    {
+      id: "All",
+      label: "All",
+      count: pendingIncoming.length + activeTransfers.length + completedTransfers.length,
+    },
+    {
+      id: "Downloading",
+      label: "Downloading",
+      count: pendingIncoming.length + activeTransfers.length,
+    },
+    { id: "Completed", label: "Completed", count: counts.completed },
+    { id: "Seeding", label: "Seeding", count: 0 },
+    { id: "Paused", label: "Paused", count: 0 },
+    { id: "Failed", label: "Failed", count: failedCount },
+  ];
+
+  const hasAnyVisible =
+    visiblePending.length > 0 ||
+    visibleActive.length > 0 ||
+    visibleHistory.length > 0;
 
   return (
     <div className="stack-lg">
-      {/* Storage & Real Status Summary */}
+      {/* Header Summary + Filter Tabs + Search */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Verified Transfer Storage &amp; History Ledger</h2>
+            <h2 className="card-title">Download Manager</h2>
             <p className="card-description">
-              Received files stream into .sspart temps, verify SHA-256 integrity before commit, and never auto-execute or overwrite.
+              Saving verified files to{" "}
+              <span style={{ color: "var(--text-ivory)", userSelect: "text" }}>
+                {downloadDir}
+              </span>
             </p>
           </div>
-          <StatusBadge label={`History DB: ${dbStatus}`} tone="purple" />
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onNavigate("explore")}
+          >
+            Share a File
+          </button>
         </div>
 
         <div
           style={{
             display: "flex",
             flexWrap: "wrap",
-            gap: 8,
-            marginBottom: 14,
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
           }}
         >
-          <StatusBadge
-            label={`${counts.pending} Pending Consent`}
-            tone={counts.pending > 0 ? "gold" : "neutral"}
-          />
-          <StatusBadge
-            label={`${counts.active} Active`}
-            tone={counts.active > 0 ? "purple" : "neutral"}
-          />
-          <StatusBadge
-            label={`${counts.completed} Completed`}
-            tone={counts.completed > 0 ? "purple" : "neutral"}
-          />
-          <StatusBadge
-            label={`${counts.rejected} Rejected`}
-            tone={counts.rejected > 0 ? "gold" : "neutral"}
-          />
-          <StatusBadge label={`${counts.cancelled} Cancelled`} tone="neutral" />
-          <StatusBadge
-            label={`${counts.failed} Failed`}
-            tone={counts.failed > 0 ? "gold" : "neutral"}
-          />
-        </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {filterTabs.map((tab) => {
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={active ? "btn btn-primary" : "btn btn-secondary"}
+                  style={{ padding: "6px 12px", fontSize: 12 }}
+                >
+                  <span>{tab.label}</span>
+                  <span style={{ opacity: 0.78 }}>({tab.count})</span>
+                </button>
+              );
+            })}
+          </div>
 
-        <div className="info-list">
-          <div className="info-row">
-            <span className="info-key">Downloads Directory</span>
-            <span
-              className="info-value"
-              style={{ userSelect: "text", wordBreak: "break-all", textAlign: "right" }}
-            >
-              {downloadDir}
-            </span>
+          <div className="topbar-search-input-box" style={{ width: 250 }}>
+            <SearchIcon aria-hidden="true" />
+            <input
+              type="search"
+              className="topbar-search-input"
+              aria-label="Filter downloads"
+              placeholder="Filter by file or device..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
           </div>
         </div>
 
@@ -170,24 +246,24 @@ export function DownloadsPage({
         ) : null}
       </section>
 
-      {/* Pending Incoming Requests */}
-      {pendingIncoming.length > 0 ? (
+      {/* Pending Incoming Transfers */}
+      {visiblePending.length > 0 ? (
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">Pending Incoming Transfer Requests</h2>
+              <h3 className="card-title">Waiting for Approval</h3>
               <p className="card-description">
-                Explicit approval is required before any disk write begins.
+                Review and approve incoming files before they are saved.
               </p>
             </div>
             <StatusBadge
-              label={`${pendingIncoming.length} Awaiting Consent`}
+              label={`${visiblePending.length} Pending`}
               tone="gold"
             />
           </div>
 
           <div className="info-list">
-            {pendingIncoming.map((req) => (
+            {visiblePending.map((req) => (
               <div
                 key={req.transferId}
                 style={{
@@ -202,7 +278,14 @@ export function DownloadsPage({
                 }}
               >
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 600, wordBreak: "break-all" }}>
+                  <div
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: 600,
+                      color: "var(--text-ivory)",
+                      wordBreak: "break-all",
+                    }}
+                  >
                     {req.fileName}
                   </div>
                   <div
@@ -212,17 +295,8 @@ export function DownloadsPage({
                       marginTop: 3,
                     }}
                   >
-                    {formatBytes(req.fileSize)} • {req.fileType} • Expires in {req.remainingSeconds}s
-                  </div>
-                  <div
-                    style={{
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 11.5,
-                      color: "var(--text-muted)",
-                      marginTop: 2,
-                    }}
-                  >
-                    From {shortPeerId(req.peerId)} • {req.transferId}
+                    {formatBytes(req.fileSize)} · From {shortPeerId(req.peerId)} ·
+                    Expires in {req.remainingSeconds}s
                   </div>
                 </div>
 
@@ -231,7 +305,7 @@ export function DownloadsPage({
                     type="button"
                     className="btn btn-secondary"
                     disabled={transferActionBusy}
-                    onClick={() => onRejectIncoming(req.transferId)}
+                    onClick={() => void onRejectIncoming(req.transferId)}
                   >
                     Reject
                   </button>
@@ -239,7 +313,7 @@ export function DownloadsPage({
                     type="button"
                     className="btn btn-primary"
                     disabled={transferActionBusy}
-                    onClick={() => onAcceptIncoming(req.transferId)}
+                    onClick={() => void onAcceptIncoming(req.transferId)}
                   >
                     Accept
                   </button>
@@ -251,91 +325,79 @@ export function DownloadsPage({
       ) : null}
 
       {/* Active Transfers */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Active Transfers</h2>
-            <p className="card-description">
-              Real-time chunk progress, stream throughput, ETA, and SHA-256 verification status.
-            </p>
+      {visibleActive.length > 0 ? (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h3 className="card-title">
+                Active Transfers ({visibleActive.length})
+              </h3>
+              <p className="card-description">
+                Live progress, speed, and estimated time remaining.
+              </p>
+            </div>
+            <StatusBadge label="In Progress" tone="purple" />
           </div>
-          <StatusBadge
-            label={`${activeTransfers.length} Active`}
-            tone={activeTransfers.length > 0 ? "purple" : "neutral"}
-          />
-        </div>
 
-        {activeTransfers.length === 0 ? (
-          <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-muted)" }}>
-            No transfers are currently streaming or awaiting receiver approval.
-          </p>
-        ) : (
           <div className="info-list">
-            {activeTransfers.map((tx) => {
-              const isHighlighted = highlightedTransferId === tx.transferId;
+            {visibleActive.map((tx) => {
               const pct =
                 tx.fileSize > 0
-                  ? Math.min(100, Math.round((tx.bytesTransferred / tx.fileSize) * 100))
-                  : 100;
+                  ? Math.min(
+                      100,
+                      Math.round((tx.bytesTransferred / tx.fileSize) * 100),
+                    )
+                  : 0;
+              const isHighlighted = tx.transferId === highlightedTransferId;
               return (
                 <div
                   key={tx.transferId}
-                  style={{
-                    padding: "12px 14px",
-                    borderRadius: "var(--radius-sm)",
-                    border: `1px solid ${
-                      isHighlighted ? "var(--gold-border)" : "var(--border-subtle)"
-                    }`,
-                    backgroundColor: isHighlighted
-                      ? "var(--gold-wash)"
-                      : "var(--bg-elevated)",
-                  }}
+                  className="home-transfer-row"
+                  style={
+                    isHighlighted
+                      ? { borderColor: "var(--gold-border)" }
+                      : undefined
+                  }
                 >
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: 12,
-                      marginBottom: 8,
+                      gap: 10,
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <StatusBadge
-                          label={tx.direction}
-                          tone={tx.direction === "Inbound" ? "gold" : "purple"}
-                        />
-                        {isHighlighted ? (
-                          <StatusBadge label="Recent Decision" tone="gold" />
-                        ) : null}
-                        <span
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 600,
-                            wordBreak: "break-all",
-                          }}
-                        >
-                          {tx.fileName}
-                        </span>
+                      <div
+                        style={{
+                          fontSize: 13.5,
+                          fontWeight: 600,
+                          color: "var(--text-ivory)",
+                        }}
+                      >
+                        {tx.fileName}
                       </div>
                       <div
                         style={{
-                          fontFamily: "var(--font-mono)",
-                          fontSize: 11.5,
+                          fontSize: 12,
                           color: "var(--text-secondary)",
-                          marginTop: 4,
                         }}
                       >
-                        Peer {shortPeerId(tx.peerId)} • {tx.transferId}
+                        {tx.direction === "Inbound" ? "From" : "To"}{" "}
+                        {shortPeerId(tx.peerId)} ·{" "}
+                        {formatBytes(tx.bytesTransferred)} /{" "}
+                        {formatBytes(tx.fileSize)} ({pct}%)
                       </div>
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <StatusBadge
-                        label={`SHA-256: ${tx.verificationStatus}`}
-                        tone={verificationTone(tx.verificationStatus)}
-                      />
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexShrink: 0,
+                      }}
+                    >
                       <StatusBadge
                         label={formatTransferStatusLabel(tx)}
                         tone={statusTone(tx)}
@@ -343,30 +405,18 @@ export function DownloadsPage({
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        onClick={() => onCancelTransfer(tx.transferId)}
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => void onCancelTransfer(tx.transferId)}
                       >
                         Cancel
                       </button>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      height: 6,
-                      borderRadius: 999,
-                      backgroundColor: "var(--bg-base)",
-                      overflow: "hidden",
-                      marginBottom: 6,
-                    }}
-                  >
+                  <div className="home-progress-track">
                     <div
-                      style={{
-                        width: `${pct}%`,
-                        height: "100%",
-                        background:
-                          "linear-gradient(90deg, var(--purple-main), var(--gold-main))",
-                        transition: "width 180ms ease",
-                      }}
+                      className="home-progress-fill"
+                      style={{ width: `${pct}%` }}
                     />
                   </div>
 
@@ -378,209 +428,161 @@ export function DownloadsPage({
                       color: "var(--text-secondary)",
                     }}
                   >
-                    <span>
-                      {formatBytes(tx.bytesTransferred)} / {formatBytes(tx.fileSize)} ({pct}%)
-                    </span>
-                    <span>
-                      {formatTransferSpeed(tx.speedBytesPerSec)} • ETA {formatEta(tx.etaSeconds)}
-                    </span>
+                    <span>Speed: {formatTransferSpeed(tx.speedBytesPerSec)}</span>
+                    <span>ETA: {formatEta(tx.etaSeconds)}</span>
                   </div>
                 </div>
               );
             })}
           </div>
-        )}
-      </section>
+        </section>
+      ) : null}
 
-      {/* Persisted Transfer History */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Transfer History</h2>
-            <p className="card-description">
-              Persisted SQLite audit log of completed, rejected, cancelled, and failed transfers.
-            </p>
+      {/* Completed / History Transfers */}
+      {visibleHistory.length > 0 ? (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h3 className="card-title">
+                Transfer History ({visibleHistory.length})
+              </h3>
+              <p className="card-description">
+                Completed saves, verification status, and declined transfers.
+              </p>
+            </div>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {(["All", "Completed", "Rejected", "Cancelled", "Failed"] as HistoryFilter[]).map(
-              (tab) => {
-                const active = historyFilter === tab;
-                return (
-                  <button
-                    key={tab}
-                    type="button"
-                    className={active ? "btn btn-primary" : "btn btn-secondary"}
-                    style={{ padding: "5px 10px", fontSize: 12 }}
-                    onClick={() => setHistoryFilter(tab)}
+
+          <div className="info-list">
+            {visibleHistory.map((tx) => {
+              const rejectionSummary = formatRejectionSummary(tx);
+              const isHighlighted = tx.transferId === highlightedTransferId;
+              return (
+                <div
+                  key={tx.transferId}
+                  className="info-row"
+                  style={
+                    isHighlighted
+                      ? {
+                          padding: "10px 12px",
+                          borderRadius: "var(--radius-sm)",
+                          backgroundColor: "var(--gold-wash)",
+                          border: "1px solid var(--gold-border)",
+                        }
+                      : undefined
+                  }
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: 600,
+                        color: "var(--text-ivory)",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      {tx.fileName}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        marginTop: 2,
+                      }}
+                    >
+                      {formatBytes(tx.fileSize)} ·{" "}
+                      {tx.direction === "Inbound" ? "Received from" : "Sent to"}{" "}
+                      {shortPeerId(tx.peerId)} ·{" "}
+                      {formatEpochTime(tx.completedAtMs ?? tx.createdAtMs)}
+                      {rejectionSummary ? ` · ${rejectionSummary}` : ""}
+                      {tx.errorReason && !rejectionSummary
+                        ? ` · ${tx.errorReason}`
+                        : ""}
+                    </div>
+                    {tx.destinationPath ? (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          marginTop: 2,
+                          userSelect: "text",
+                          wordBreak: "break-all",
+                        }}
+                      >
+                        Saved to: {tx.destinationPath}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexShrink: 0,
+                    }}
                   >
-                    {tab}
-                  </button>
-                );
-              },
-            )}
+                    <StatusBadge
+                      label={verificationLabel(tx.verificationStatus)}
+                      tone={verificationTone(tx.verificationStatus)}
+                    />
+                    <StatusBadge
+                      label={formatTransferStatusLabel(tx)}
+                      tone={statusTone(tx)}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
-        </div>
+        </section>
+      ) : null}
 
-        {filteredHistory.length === 0 ? (
+      {/* Empty States (including honest Seeding / Paused states) */}
+      {!hasAnyVisible ? (
+        <section className="card">
           <EmptyState
             icon={<DownloadsIcon />}
             title={
-              completedTransfers.length === 0
-                ? "No Transfer History Yet"
-                : `No ${historyFilter} Transfers`
+              filter === "Seeding"
+                ? "Swarm seeding is not yet active"
+                : filter === "Paused"
+                  ? "Pause & resume is not yet active"
+                  : normalizedQuery
+                    ? "No transfers match your search"
+                    : `No ${filter === "All" ? "" : `${filter.toLowerCase()} `}transfers yet`
             }
             description={
-              completedTransfers.length === 0
-                ? "Completed, rejected, cancelled, and SHA-256 verified file transfers between authenticated peers will appear here."
-                : `No recorded transfers currently match the ${historyFilter} filter.`
+              filter === "Seeding" || filter === "Paused"
+                ? "Torrent seeding and pause/resume controls will become available once the BitTorrent swarm backend is implemented."
+                : normalizedQuery
+                  ? "Try clearing your search filter to view all transfers."
+                  : "Send or receive a file from Explore & Share to see live progress and verified downloads here."
             }
             action={
-              completedTransfers.length === 0 ? (
+              filter === "All" && !normalizedQuery ? (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => onNavigate("send")}
+                  onClick={() => onNavigate("explore")}
                 >
-                  Send a File
+                  Open Explore &amp; Share
                 </button>
               ) : (
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => setHistoryFilter("All")}
+                  onClick={() => {
+                    setFilter("All");
+                    setSearchQuery("");
+                  }}
                 >
-                  Show All Records
+                  Show All Transfers
                 </button>
               )
             }
           />
-        ) : (
-          <div className="info-list">
-            {filteredHistory.map((tx) => {
-              const isHighlighted = highlightedTransferId === tx.transferId;
-              const rejectionSummary = formatRejectionSummary(tx);
-              return (
-                <div
-                  key={tx.transferId}
-                  style={{
-                    padding: "12px 14px",
-                    borderRadius: "var(--radius-sm)",
-                    border: `1px solid ${
-                      isHighlighted ? "var(--gold-border)" : "var(--border-subtle)"
-                    }`,
-                    backgroundColor: isHighlighted
-                      ? "var(--gold-wash)"
-                      : "var(--bg-elevated)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-                      <StatusBadge
-                        label={tx.direction}
-                        tone={tx.direction === "Inbound" ? "gold" : "purple"}
-                      />
-                      {isHighlighted ? (
-                        <StatusBadge label="Recent Decision" tone="gold" />
-                      ) : null}
-                      <span
-                        style={{
-                          fontSize: 13.5,
-                          fontWeight: 600,
-                          color: "var(--text-primary)",
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        {tx.fileName}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
-                      <StatusBadge
-                        label={`SHA-256: ${tx.verificationStatus}`}
-                        tone={verificationTone(tx.verificationStatus)}
-                      />
-                      <StatusBadge
-                        label={formatTransferStatusLabel(tx)}
-                        tone={statusTone(tx)}
-                      />
-                    </div>
-                  </div>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: 14,
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <span>Size: {formatBytes(tx.fileSize)}</span>
-                    <span>Transferred: {formatBytes(tx.bytesTransferred)}</span>
-                    <span>
-                      Peer:{" "}
-                      <code style={{ fontFamily: "var(--font-mono)" }}>
-                        {shortPeerId(tx.peerId)}
-                      </code>
-                    </span>
-                    <span>
-                      Time: {formatEpochTime(tx.completedAtMs ?? tx.createdAtMs)}
-                    </span>
-                  </div>
-
-                  {tx.sha256 ? (
-                    <div
-                      style={{
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 11,
-                        color: "var(--text-muted)",
-                        userSelect: "text",
-                        wordBreak: "break-all",
-                      }}
-                    >
-                      SHA-256: {tx.sha256}
-                    </div>
-                  ) : null}
-
-                  {tx.destinationPath && isTransferVisiblyCompleted(tx) ? (
-                    <div
-                      style={{
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 11,
-                        color: "var(--text-secondary)",
-                        userSelect: "text",
-                        wordBreak: "break-all",
-                      }}
-                    >
-                      Saved: {tx.destinationPath}
-                    </div>
-                  ) : null}
-
-                  {rejectionSummary ? (
-                    <div style={{ fontSize: 12, color: "var(--gold-main)", fontWeight: 500 }}>
-                      {rejectionSummary}
-                    </div>
-                  ) : tx.errorReason ? (
-                    <div style={{ fontSize: 12, color: "var(--gold-main)" }}>
-                      {tx.errorReason}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+        </section>
+      ) : null}
     </div>
   );
 }

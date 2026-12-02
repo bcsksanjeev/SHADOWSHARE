@@ -1,17 +1,19 @@
 import type { ReactNode } from "react";
 import { ShadowGhostEmblem } from "../brand/ShadowGhostEmblem";
 import {
-  DashboardIcon,
+  ChannelsIcon,
   DownloadsIcon,
-  NetworkIcon,
+  ExploreIcon,
+  HomeIcon,
+  MessagesIcon,
   RoomsIcon,
-  SendIcon,
   SettingsIcon,
 } from "../common/Icons";
 import { StatusBadge } from "../common/StatusBadge";
-import { NAV_ITEMS } from "../../data/navigation";
+import { PRIMARY_NAV_ITEMS } from "../../data/navigation";
 import type { NavSectionId } from "../../types/navigation";
 import type { NetworkNodeStatus } from "../../types/network";
+import { translateOverallNetworkStatus } from "../../utils/networkLabels";
 
 interface SidebarProps {
   activeSection: NavSectionId;
@@ -20,12 +22,14 @@ interface SidebarProps {
 }
 
 const SECTION_ICONS: Record<NavSectionId, ReactNode> = {
-  dashboard: <DashboardIcon />,
-  send: <SendIcon />,
+  home: <HomeIcon />,
+  explore: <ExploreIcon />,
   downloads: <DownloadsIcon />,
-  network: <NetworkIcon />,
+  messages: <MessagesIcon />,
   rooms: <RoomsIcon />,
+  channels: <ChannelsIcon />,
   settings: <SettingsIcon />,
+  diagnostics: <SettingsIcon />,
 };
 
 export function Sidebar({
@@ -33,18 +37,9 @@ export function Sidebar({
   onSelectSection,
   nodeStatus,
 }: SidebarProps) {
-  const state = nodeStatus?.state ?? "Stopped";
-  const badgeTone =
-    state === "Running" ? "purple" : state === "Error" ? "gold" : "neutral";
-  const listenText =
-    nodeStatus?.isListening && nodeStatus.listenMode === "LocalNetwork"
-      ? "LAN + mDNS"
-      : nodeStatus?.isListening
-        ? "Loopback"
-        : state === "Running"
-          ? "Starting..."
-          : "Not listening";
-  const discoveredCount = nodeStatus?.discoveredPeers.length ?? 0;
+  const overallStatus = translateOverallNetworkStatus(nodeStatus);
+  const settingsActive =
+    activeSection === "settings" || activeSection === "diagnostics";
 
   return (
     <aside className="sidebar" aria-label="Primary navigation">
@@ -52,13 +47,13 @@ export function Sidebar({
         <ShadowGhostEmblem size={38} />
         <div className="sidebar-brand-text">
           <span className="sidebar-title">SHADOWSHARE</span>
-          <span className="sidebar-tagline">Hybrid P2P Desktop</span>
+          <span className="sidebar-tagline">Private Peer Sharing</span>
         </div>
       </div>
 
       <nav className="sidebar-nav">
-        <div className="sidebar-section-label">Workspace</div>
-        {NAV_ITEMS.map((item) => {
+        <div className="sidebar-section-label">Explore</div>
+        {PRIMARY_NAV_ITEMS.map((item) => {
           const isActive = item.id === activeSection;
           return (
             <button
@@ -78,15 +73,27 @@ export function Sidebar({
       </nav>
 
       <div className="sidebar-footer">
+        <button
+          type="button"
+          className={`nav-button ${settingsActive ? "is-active" : ""}`}
+          onClick={() => onSelectSection("settings")}
+          aria-current={settingsActive ? "page" : undefined}
+        >
+          <span className="nav-icon" aria-hidden="true">
+            <SettingsIcon />
+          </span>
+          <span>Settings</span>
+        </button>
+
         <div className="node-status-card">
           <div className="node-status-row">
-            <span className="node-status-label">Local Node</span>
-            <StatusBadge label={state} tone={badgeTone} />
+            <span className="node-status-label">Network</span>
+            <StatusBadge
+              label={overallStatus.label}
+              tone={overallStatus.tone}
+            />
           </div>
-          <span className="node-status-sub">
-            {listenText} • {discoveredCount} discovered •{" "}
-            {nodeStatus?.connectedPeers ?? 0} connected
-          </span>
+          <span className="node-status-sub">{overallStatus.detail}</span>
         </div>
       </div>
     </aside>

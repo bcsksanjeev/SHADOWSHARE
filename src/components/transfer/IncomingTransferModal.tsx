@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { ShadowGhostEmblem } from "../brand/ShadowGhostEmblem";
 import { StatusBadge } from "../common/StatusBadge";
 import type { PendingIncomingTransfer } from "../../types/transfer";
-import { formatBytes } from "../../utils/format";
+import { formatBytes, shortPeerId } from "../../utils/format";
 
 interface IncomingTransferModalProps {
   request: PendingIncomingTransfer;
@@ -20,6 +21,8 @@ export function IncomingTransferModal({
   onAccept,
   onReject,
 }: IncomingTransferModalProps) {
+  const [showDetails, setShowDetails] = useState(false);
+
   return (
     <div
       role="dialog"
@@ -41,7 +44,7 @@ export function IncomingTransferModal({
         className="card"
         style={{
           width: "100%",
-          maxWidth: 560,
+          maxWidth: 520,
           borderColor: "var(--gold-border)",
           background:
             "linear-gradient(160deg, rgba(24, 24, 34, 0.98) 0%, rgba(15, 15, 22, 0.99) 100%)",
@@ -65,12 +68,16 @@ export function IncomingTransferModal({
               <h2
                 id="incoming-transfer-modal-title"
                 className="card-title"
-                style={{ fontFamily: "var(--font-serif)", letterSpacing: "0.04em" }}
+                style={{
+                  fontFamily: "var(--font-serif)",
+                  letterSpacing: "0.03em",
+                  color: "var(--text-ivory)",
+                }}
               >
                 Incoming File Transfer
               </h2>
               <p className="card-description">
-                Explicit receiver consent is required before streaming or writing to disk.
+                Approve before saving this file to your Downloads folder.
               </p>
             </div>
           </div>
@@ -102,7 +109,7 @@ export function IncomingTransferModal({
           </div>
         ) : null}
 
-        <div className="info-list" style={{ marginBottom: 16 }}>
+        <div className="info-list" style={{ marginBottom: 14 }}>
           <div className="info-row">
             <span className="info-key">File Name</span>
             <span
@@ -121,64 +128,92 @@ export function IncomingTransferModal({
 
           <div className="info-row">
             <span className="info-key">File Size</span>
-            <span className="info-value">
-              {formatBytes(request.fileSize)} ({request.fileSize.toLocaleString()} bytes)
+            <span className="info-value" style={{ color: "var(--text-ivory)" }}>
+              {formatBytes(request.fileSize)}
             </span>
           </div>
 
           <div className="info-row">
-            <span className="info-key">File Type</span>
-            <StatusBadge label={request.fileType} tone="purple" />
-          </div>
-
-          <div className="info-row">
-            <span className="info-key">Sender Peer ID</span>
-            <span
-              className="info-value"
-              style={{
-                userSelect: "text",
-                wordBreak: "break-all",
-                textAlign: "right",
-              }}
-            >
-              {request.peerId}
+            <span className="info-key">Sending Device</span>
+            <span className="info-value" style={{ color: "var(--text-ivory)" }}>
+              {shortPeerId(request.peerId)}
             </span>
-          </div>
-
-          <div className="info-row">
-            <span className="info-key">Save Directory</span>
-            <span
-              className="info-value"
-              style={{
-                userSelect: "text",
-                wordBreak: "break-all",
-                textAlign: "right",
-              }}
-            >
-              {request.destinationDir}
-            </span>
-          </div>
-
-          <div className="info-row">
-            <span className="info-key">Transfer ID</span>
-            <span className="info-value">{request.transferId}</span>
           </div>
         </div>
 
-        <p
-          style={{
-            margin: "0 0 16px",
-            fontSize: 12,
-            color: "var(--text-secondary)",
-            backgroundColor: "rgba(18, 18, 26, 0.8)",
-            border: "1px solid var(--border-subtle)",
-            borderRadius: "var(--radius-sm)",
-            padding: "8px 10px",
-          }}
-        >
-          Integrity is verified via SHA-256 over the Noise-encrypted Yamux stream.
-          Existing files are never overwritten, and received files are never executed automatically.
-        </p>
+        <div style={{ marginBottom: 16 }}>
+          <button
+            type="button"
+            className="home-link-btn"
+            style={{ padding: "4px 0" }}
+            onClick={() => setShowDetails((prev) => !prev)}
+            aria-expanded={showDetails}
+          >
+            {showDetails ? "Hide technical details ▴" : "Show technical details ▾"}
+          </button>
+
+          {showDetails ? (
+            <div
+              className="info-list"
+              style={{
+                marginTop: 10,
+                padding: 12,
+                borderRadius: "var(--radius-sm)",
+                backgroundColor: "rgba(12, 12, 18, 0.72)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="info-row">
+                <span className="info-key">File Type</span>
+                <StatusBadge label={request.fileType} tone="purple" />
+              </div>
+
+              <div className="info-row">
+                <span className="info-key">Sender Peer ID</span>
+                <span
+                  className="info-value"
+                  style={{
+                    userSelect: "text",
+                    wordBreak: "break-all",
+                    textAlign: "right",
+                  }}
+                >
+                  {request.peerId}
+                </span>
+              </div>
+
+              <div className="info-row">
+                <span className="info-key">Save Directory</span>
+                <span
+                  className="info-value"
+                  style={{
+                    userSelect: "text",
+                    wordBreak: "break-all",
+                    textAlign: "right",
+                  }}
+                >
+                  {request.destinationDir}
+                </span>
+              </div>
+
+              <div className="info-row">
+                <span className="info-key">Transfer ID</span>
+                <span className="info-value">{request.transferId}</span>
+              </div>
+
+              <p
+                style={{
+                  margin: "4px 0 0",
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                Verified automatically with SHA-256 before saving. Existing files
+                are never overwritten, and downloaded files never auto-execute.
+              </p>
+            </div>
+          ) : null}
+        </div>
 
         <div
           style={{

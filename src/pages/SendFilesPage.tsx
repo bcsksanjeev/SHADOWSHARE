@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/common/EmptyState";
-import { NetworkIcon, SendIcon } from "../components/common/Icons";
+import {
+  DownloadsIcon,
+  ExploreIcon,
+  NetworkIcon,
+  SendIcon,
+} from "../components/common/Icons";
 import { StatusBadge } from "../components/common/StatusBadge";
 import type { NavSectionId } from "../types/navigation";
 import type { NetworkNodeStatus } from "../types/network";
@@ -16,6 +21,7 @@ import {
   formatTransferSpeed,
   shortPeerId,
 } from "../utils/format";
+import { translateConnectionStage } from "../utils/networkLabels";
 import {
   formatRejectionSummary,
   formatTransferStatusLabel,
@@ -25,14 +31,23 @@ import {
 interface SendFilesPageProps {
   nodeStatus: NetworkNodeStatus | null;
   transfersState: TransfersSnapshot | null;
+  networkActionBusy: boolean;
+  connectingPeerIds: Record<string, boolean>;
+  networkError: string | null;
   transferError: string | null;
+  onStartDiscovery: () => void;
+  onStopDiscovery: () => void;
+  onConnectPeer: (peerId: string) => void;
+  onDisconnectPeer: (peerId: string) => void;
   onPickFiles: () => Promise<LocalFileInfo[]>;
   onSendFile: (peerId: string, filePath: string) => Promise<void>;
   onCancelTransfer: (transferId: string) => Promise<void>;
   onNavigate: (section: NavSectionId) => void;
 }
 
-function outboundStatusTone(status: TransferRecord["status"]): "neutral" | "gold" | "purple" {
+function outboundStatusTone(
+  status: TransferRecord["status"],
+): "neutral" | "gold" | "purple" {
   switch (status) {
     case "Completed":
     case "Transferring":
@@ -50,7 +65,14 @@ function outboundStatusTone(status: TransferRecord["status"]): "neutral" | "gold
 export function SendFilesPage({
   nodeStatus,
   transfersState,
+  networkActionBusy,
+  connectingPeerIds,
+  networkError,
   transferError,
+  onStartDiscovery,
+  onStopDiscovery,
+  onConnectPeer,
+  onDisconnectPeer,
   onPickFiles,
   onSendFile,
   onCancelTransfer,
@@ -60,22 +82,40 @@ export function SendFilesPage({
     () => nodeStatus?.connectedPeerDetails ?? [],
     [nodeStatus?.connectedPeerDetails],
   );
+  const discoveredPeers = useMemo(
+    () => nodeStatus?.discoveredPeers ?? [],
+    [nodeStatus?.discoveredPeers],
+  );
+  const connectionStates = useMemo(
+    () => nodeStatus?.peerConnectionStates ?? [],
+    [nodeStatus?.peerConnectionStates],
+  );
+
   const [selectedPeerId, setSelectedPeerId] = useState<string>("");
   const [stagedFiles, setStagedFiles] = useState<LocalFileInfo[]>([]);
   const [pickingFiles, setPickingFiles] = useState(false);
   const [sendingPaths, setSendingPaths] = useState<Record<string, boolean>>({});
   const [localError, setLocalError] = useState<string | null>(null);
 
+  const discoveryActive = nodeStatus?.discoveryState === "Active";
+
   useEffect(() => {
     if (connectedPeers.length === 0) {
       setSelectedPeerId("");
       return;
     }
-    const stillConnected = connectedPeers.some((p) => p.peerId === selectedPeerId);
+    const stillConnected = connectedPeers.some(
+      (p) => p.peerId === selectedPeerId,
+    );
     if (!stillConnected) {
       setSelectedPeerId(connectedPeers[0].peerId);
     }
   }, [connectedPeers, selectedPeerId]);
+
+  const availableDiscoveredPeers = useMemo(() => {
+    const connectedSet = new Set(connectedPeers.map((p) => p.peerId));
+    return discoveredPeers.filter((p) => !connectedSet.has(p.peerId));
+  }, [connectedPeers, discoveredPeers]);
 
   const activeOutbound = useMemo(
     () =>
@@ -89,7 +129,7 @@ export function SendFilesPage({
     () =>
       (transfersState?.completedTransfers ?? [])
         .filter((t) => t.direction === "Outbound")
-        .slice(0, 6),
+        .slice(0, 5),
     [transfersState?.completedTransfers],
   );
 
@@ -123,7 +163,7 @@ export function SendFilesPage({
 
   const handleSendSingle = async (file: LocalFileInfo) => {
     if (!selectedPeerId) {
-      setLocalError("Select an authenticated connected peer first.");
+      setLocalError("Connect and select a device first.");
       return;
     }
     setSendingPaths((prev) => ({ ...prev, [file.path]: true }));
@@ -160,136 +200,322 @@ export function SendFilesPage({
     }
   };
 
-  const displayedError = localError ?? transferError;
-  const nodeRunning = nodeStatus?.state === "Running";
+  const displayedError = localError ?? transferError ?? networkError;
 
   return (
     <div className="stack-lg">
+      {displayedError ? (
+        <div
+          style={{
+            padding: "11px 14px",
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--gold-border)",
+            backgroundColor: "var(--gold-wash)",
+            color: "var(--gold-main)",
+            fontSize: 12.5,
+          }}
+        >
+          {displayedError}
+        </div>
+      ) : null}
+
+      {/* Local Network & Direct Device Sharing */}
       <div className="two-col-grid">
-        {/* Recipient Peer Selection */}
+        {/* Devices Discovery & Connection */}
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">Authenticated Recipient Peer</h2>
+              <h2 className="card-title">Nearby &amp; Connected Devices</h2>
               <p className="card-description">
-                Transfers strictly require an approved Noise + Yamux session.
+                Find devices on your network and connect with mutual consent.
               </p>
             </div>
-            <StatusBadge
-              label={`${connectedPeers.length} Connected`}
-              tone={connectedPeers.length > 0 ? "purple" : "neutral"}
-            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className={discoveryActive ? "btn btn-secondary" : "btn btn-primary"}
+                style={{ padding: "6px 12px", fontSize: 12 }}
+                disabled={networkActionBusy}
+                onClick={discoveryActive ? onStopDiscovery : onStartDiscovery}
+              >
+                {networkActionBusy
+                  ? "Updating..."
+                  : discoveryActive
+                    ? "Pause Discovery"
+                    : "Find Nearby"}
+              </button>
+            </div>
           </div>
 
-          {!nodeRunning || connectedPeers.length === 0 ? (
-            <EmptyState
-              icon={<NetworkIcon />}
-              title={
-                nodeRunning
-                  ? "No Approved Connected Peers"
-                  : "P2P Node Is Stopped"
-              }
-              description={
-                nodeRunning
-                  ? "Connect to a discovered LAN peer and complete mutual approval in Network Explorer before sending files."
-                  : "Start the libp2p node and connect to a peer in Network Explorer first."
-              }
-              action={
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => onNavigate("network")}
-                >
-                  Open Network Explorer
-                </button>
-              }
-            />
-          ) : (
-            <div className="info-list">
-              {connectedPeers.map((peer) => {
-                const isSelected = peer.peerId === selectedPeerId;
-                return (
-                  <button
-                    key={peer.peerId}
-                    type="button"
-                    onClick={() => setSelectedPeerId(peer.peerId)}
-                    style={{
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "12px 14px",
-                      borderRadius: "var(--radius-sm)",
-                      border: `1px solid ${
-                        isSelected
-                          ? "var(--gold-border)"
-                          : "var(--border-subtle)"
-                      }`,
-                      backgroundColor: isSelected
-                        ? "var(--gold-wash)"
-                        : "var(--bg-elevated)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div
+          {/* Connected Devices */}
+          {connectedPeers.length > 0 ? (
+            <div style={{ marginBottom: 14 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  color: "var(--text-muted)",
+                  marginBottom: 8,
+                }}
+              >
+                Connected Devices ({connectedPeers.length})
+              </div>
+              <div className="info-list">
+                {connectedPeers.map((peer) => {
+                  const isSelected = peer.peerId === selectedPeerId;
+                  const stageInfo = translateConnectionStage(
+                    peer.stage,
+                    "Connected",
+                  );
+                  return (
+                    <div
+                      key={peer.peerId}
+                      style={{
+                        padding: "11px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        border: `1px solid ${
+                          isSelected
+                            ? "var(--gold-border)"
+                            : "var(--border-subtle)"
+                        }`,
+                        backgroundColor: isSelected
+                          ? "var(--gold-wash)"
+                          : "var(--bg-elevated)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPeerId(peer.peerId)}
                         style={{
-                          fontFamily: "var(--font-mono)",
-                          fontSize: 12.5,
-                          color: isSelected
-                            ? "var(--gold-main)"
-                            : "var(--text-primary)",
-                          wordBreak: "break-all",
+                          textAlign: "left",
+                          flex: 1,
+                          minWidth: 0,
                         }}
                       >
-                        {peer.peerId}
-                      </div>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: isSelected
+                              ? "var(--gold-main)"
+                              : "var(--text-ivory)",
+                          }}
+                        >
+                          {shortPeerId(peer.peerId)}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            marginTop: 2,
+                          }}
+                        >
+                          {isSelected
+                            ? "Selected recipient · Direct link"
+                            : "Click to select for file sharing"}
+                        </div>
+                      </button>
+
                       <div
                         style={{
-                          fontSize: 11.5,
-                          color: "var(--text-secondary)",
-                          marginTop: 4,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexShrink: 0,
                         }}
                       >
-                        {peer.address}
+                        <StatusBadge
+                          label={stageInfo.label}
+                          tone={stageInfo.tone}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: "5px 10px", fontSize: 11.5 }}
+                          onClick={() => onDisconnectPeer(peer.peerId)}
+                        >
+                          Disconnect
+                        </button>
                       </div>
                     </div>
-                    <StatusBadge
-                      label={isSelected ? "Selected" : "Connected"}
-                      tone={isSelected ? "gold" : "purple"}
-                    />
-                  </button>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          )}
+          ) : null}
+
+          {/* Discovered Available Devices */}
+          <div>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: 8,
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  color: "var(--text-muted)",
+                }}
+              >
+                Available Nearby ({availableDiscoveredPeers.length})
+              </span>
+              <button
+                type="button"
+                className="home-link-btn"
+                style={{ fontSize: 11.5 }}
+                onClick={() => onNavigate("diagnostics")}
+              >
+                Remote lookup &amp; diagnostics →
+              </button>
+            </div>
+
+            {availableDiscoveredPeers.length === 0 ? (
+              <EmptyState
+                icon={<NetworkIcon />}
+                title={
+                  discoveryActive
+                    ? "Looking for nearby devices..."
+                    : connectedPeers.length > 0
+                      ? "No other nearby devices"
+                      : "Nearby discovery is paused"
+                }
+                description={
+                  discoveryActive
+                    ? "Make sure SHADOWSHARE is open and discovering on the other device on your Wi-Fi or LAN."
+                    : "Turn on Find Nearby to automatically spot devices on your local network."
+                }
+                action={
+                  !discoveryActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={networkActionBusy}
+                      onClick={onStartDiscovery}
+                    >
+                      Find Nearby Devices
+                    </button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="info-list">
+                {availableDiscoveredPeers.map((peer) => {
+                  const attempt = connectionStates.find(
+                    (s) => s.peerId === peer.peerId,
+                  );
+                  const stageInfo = translateConnectionStage(
+                    attempt?.stage,
+                    attempt?.state,
+                  );
+                  const isBusy =
+                    Boolean(connectingPeerIds[peer.peerId]) ||
+                    attempt?.state === "Connecting" ||
+                    attempt?.state === "PendingApproval";
+
+                  return (
+                    <div
+                      key={peer.peerId}
+                      style={{
+                        padding: "11px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-subtle)",
+                        backgroundColor: "var(--bg-elevated)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "var(--text-ivory)",
+                          }}
+                        >
+                          {shortPeerId(peer.peerId)}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            marginTop: 2,
+                          }}
+                        >
+                          {peer.discoverySource === "InternetDht"
+                            ? "Remote device"
+                            : "Nearby on local network"}
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <StatusBadge
+                          label={stageInfo.label}
+                          tone={stageInfo.tone}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "6px 12px", fontSize: 12 }}
+                          disabled={isBusy}
+                          onClick={() => onConnectPeer(peer.peerId)}
+                        >
+                          {isBusy ? "Connecting..." : "Connect"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </section>
 
-        {/* Native File Picker & Queue */}
+        {/* Direct File Staging & Dispatch */}
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">Select Local Files</h2>
+              <h2 className="card-title">Send Files Directly</h2>
               <p className="card-description">
-                Streams directly from disk in 64 KB verified chunks (no IPC buffering).
+                {selectedPeerId
+                  ? `Sending to ${shortPeerId(selectedPeerId)} · Receiver approval required`
+                  : "Select or connect a device on the left to send files."}
               </p>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={handleSelectFiles}
                 disabled={pickingFiles}
+                onClick={() => void handleSelectFiles()}
               >
-                {pickingFiles ? "Opening Picker..." : "Choose Files"}
+                {pickingFiles ? "Opening..." : "Select Files"}
               </button>
               {stagedFiles.length > 1 && selectedPeerId ? (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={handleSendAll}
-                  disabled={Object.keys(sendingPaths).length > 0}
+                  onClick={() => void handleSendAll()}
                 >
                   Send All ({stagedFiles.length})
                 </button>
@@ -297,86 +523,61 @@ export function SendFilesPage({
             </div>
           </div>
 
-          {displayedError ? (
-            <div
-              style={{
-                marginBottom: 14,
-                padding: "10px 12px",
-                borderRadius: "var(--radius-sm)",
-                border: "1px solid var(--gold-border)",
-                backgroundColor: "var(--gold-wash)",
-                color: "var(--gold-main)",
-                fontSize: 12.5,
-              }}
-            >
-              {displayedError}
-            </div>
-          ) : null}
-
           {stagedFiles.length === 0 ? (
             <EmptyState
               icon={<SendIcon />}
-              title="No Files Staged"
-              description="Use Choose Files to pick one or more files from this computer via the native OS dialog."
+              title="No files selected yet"
+              description="Choose one or more files from your computer to send directly over an encrypted connection."
               action={
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={handleSelectFiles}
                   disabled={pickingFiles}
+                  onClick={() => void handleSelectFiles()}
                 >
-                  Choose Files
+                  Choose Files to Send
                 </button>
               }
             />
           ) : (
             <div className="info-list">
               {stagedFiles.map((file) => {
-                const busy = Boolean(sendingPaths[file.path]);
+                const isSending = Boolean(sendingPaths[file.path]);
                 return (
                   <div
                     key={file.path}
                     style={{
-                      padding: "12px 14px",
+                      padding: "11px 12px",
                       borderRadius: "var(--radius-sm)",
                       border: "1px solid var(--border-subtle)",
                       backgroundColor: "var(--bg-elevated)",
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: 12,
+                      gap: 10,
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
                       <div
                         style={{
-                          fontSize: 13.5,
+                          fontSize: 13,
                           fontWeight: 600,
-                          color: "var(--text-primary)",
-                          wordBreak: "break-all",
+                          color: "var(--text-ivory)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                       >
                         {file.fileName}
                       </div>
                       <div
                         style={{
-                          fontSize: 12,
+                          fontSize: 11.5,
                           color: "var(--text-secondary)",
                           marginTop: 2,
                         }}
                       >
-                        {formatBytes(file.fileSize)} • {file.fileType}
-                      </div>
-                      <div
-                        style={{
-                          fontFamily: "var(--font-mono)",
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                          marginTop: 3,
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        {file.path}
+                        {formatBytes(file.fileSize)} · {file.fileType}
                       </div>
                     </div>
 
@@ -384,18 +585,19 @@ export function SendFilesPage({
                       <button
                         type="button"
                         className="btn btn-secondary"
+                        style={{ padding: "5px 10px", fontSize: 12 }}
                         onClick={() => handleRemoveStaged(file.path)}
-                        disabled={busy}
                       >
                         Remove
                       </button>
                       <button
                         type="button"
                         className="btn btn-primary"
-                        onClick={() => handleSendSingle(file)}
-                        disabled={!selectedPeerId || busy}
+                        style={{ padding: "5px 12px", fontSize: 12 }}
+                        disabled={!selectedPeerId || isSending}
+                        onClick={() => void handleSendSingle(file)}
                       >
-                        {busy ? "Requesting..." : "Send File"}
+                        {isSending ? "Sending..." : "Send"}
                       </button>
                     </div>
                   </div>
@@ -406,49 +608,38 @@ export function SendFilesPage({
         </section>
       </div>
 
-      {/* Active Outbound Transfers */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Active Outbound Transfers</h2>
-            <p className="card-description">
-              Live Yamux stream progress, throughput, SHA-256 computation, and receiver consent status.
-            </p>
+      {/* Live Outbound Progress */}
+      {activeOutbound.length > 0 ? (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">
+                Sending Now ({activeOutbound.length})
+              </h2>
+              <p className="card-description">
+                Real-time upload progress and integrity verification.
+              </p>
+            </div>
+            <StatusBadge label="Active" tone="purple" />
           </div>
-          <StatusBadge
-            label={`${activeOutbound.length} Active`}
-            tone={activeOutbound.length > 0 ? "purple" : "neutral"}
-          />
-        </div>
 
-        {activeOutbound.length === 0 ? (
-          <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-muted)" }}>
-            No outbound file transfers currently awaiting approval or streaming.
-          </p>
-        ) : (
           <div className="info-list">
             {activeOutbound.map((tx) => {
               const pct =
                 tx.fileSize > 0
-                  ? Math.min(100, Math.round((tx.bytesTransferred / tx.fileSize) * 100))
-                  : 100;
+                  ? Math.min(
+                      100,
+                      Math.round((tx.bytesTransferred / tx.fileSize) * 100),
+                    )
+                  : 0;
               return (
-                <div
-                  key={tx.transferId}
-                  style={{
-                    padding: "12px 14px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--border-subtle)",
-                    backgroundColor: "var(--bg-elevated)",
-                  }}
-                >
+                <div key={tx.transferId} className="home-transfer-row">
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: 12,
-                      marginBottom: 8,
+                      gap: 10,
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
@@ -456,8 +647,7 @@ export function SendFilesPage({
                         style={{
                           fontSize: 13.5,
                           fontWeight: 600,
-                          color: "var(--text-primary)",
-                          wordBreak: "break-all",
+                          color: "var(--text-ivory)",
                         }}
                       >
                         {tx.fileName}
@@ -466,11 +656,11 @@ export function SendFilesPage({
                         style={{
                           fontSize: 11.5,
                           color: "var(--text-secondary)",
-                          fontFamily: "var(--font-mono)",
-                          marginTop: 2,
                         }}
                       >
-                        To {shortPeerId(tx.peerId)} • {tx.transferId}
+                        To {shortPeerId(tx.peerId)} ·{" "}
+                        {formatBytes(tx.bytesTransferred)} /{" "}
+                        {formatBytes(tx.fileSize)} ({pct}%)
                       </div>
                     </div>
 
@@ -482,30 +672,18 @@ export function SendFilesPage({
                       <button
                         type="button"
                         className="btn btn-secondary"
-                        onClick={() => onCancelTransfer(tx.transferId)}
+                        style={{ padding: "5px 10px", fontSize: 12 }}
+                        onClick={() => void onCancelTransfer(tx.transferId)}
                       >
                         Cancel
                       </button>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      height: 6,
-                      borderRadius: 999,
-                      backgroundColor: "var(--bg-base)",
-                      overflow: "hidden",
-                      marginBottom: 6,
-                    }}
-                  >
+                  <div className="home-progress-track">
                     <div
-                      style={{
-                        width: `${pct}%`,
-                        height: "100%",
-                        background:
-                          "linear-gradient(90deg, var(--purple-main), var(--gold-main))",
-                        transition: "width 180ms ease",
-                      }}
+                      className="home-progress-fill"
+                      style={{ width: `${pct}%` }}
                     />
                   </div>
 
@@ -517,28 +695,103 @@ export function SendFilesPage({
                       color: "var(--text-secondary)",
                     }}
                   >
-                    <span>
-                      {formatBytes(tx.bytesTransferred)} / {formatBytes(tx.fileSize)} ({pct}%)
-                    </span>
-                    <span>
-                      {formatTransferSpeed(tx.speedBytesPerSec)} • ETA {formatEta(tx.etaSeconds)}
-                    </span>
+                    <span>Speed: {formatTransferSpeed(tx.speedBytesPerSec)}</span>
+                    <span>ETA: {formatEta(tx.etaSeconds)}</span>
                   </div>
                 </div>
               );
             })}
           </div>
-        )}
+        </section>
+      ) : null}
+
+      {/* Global P2P Swarm (Honest Future Backend Placeholder) */}
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Global P2P Swarm (Magnets &amp; Torrents)</h2>
+            <p className="card-description">
+              Decentralized magnet links, .torrent files, and swarm seeding will
+              activate once the BitTorrent engine is integrated.
+            </p>
+          </div>
+          <StatusBadge label="Engine Pending" tone="neutral" />
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+            gap: 12,
+          }}
+        >
+          <button
+            type="button"
+            className="home-action-tile is-unavailable"
+            disabled
+          >
+            <div className="home-action-head">
+              <span className="home-action-icon" aria-hidden="true">
+                <ExploreIcon />
+              </span>
+              <span className="home-action-tag">Unavailable</span>
+            </div>
+            <div>
+              <div className="home-action-title">Add Magnet Link</div>
+              <div className="home-action-desc">
+                Paste magnet URI once swarm engine is enabled
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="home-action-tile is-unavailable"
+            disabled
+          >
+            <div className="home-action-head">
+              <span className="home-action-icon" aria-hidden="true">
+                <DownloadsIcon />
+              </span>
+              <span className="home-action-tag">Unavailable</span>
+            </div>
+            <div>
+              <div className="home-action-title">Open .torrent File</div>
+              <div className="home-action-desc">
+                Select a torrent file once swarm engine is enabled
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="home-action-tile is-unavailable"
+            disabled
+          >
+            <div className="home-action-head">
+              <span className="home-action-icon" aria-hidden="true">
+                <SendIcon />
+              </span>
+              <span className="home-action-tag">Unavailable</span>
+            </div>
+            <div>
+              <div className="home-action-title">Create Torrent</div>
+              <div className="home-action-desc">
+                Package files for swarm seeding in a future release
+              </div>
+            </div>
+          </button>
+        </div>
       </section>
 
-      {/* Recent Outbound History */}
+      {/* Recent Outbound Results */}
       {recentOutbound.length > 0 ? (
         <section className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">Recent Outbound Results</h2>
+              <h2 className="card-title">Recent Outbound Transfers</h2>
               <p className="card-description">
-                Completed, rejected, cancelled, and verified outgoing transfers.
+                Completed, declined, and verified file dispatches.
               </p>
             </div>
             <button
@@ -546,7 +799,7 @@ export function SendFilesPage({
               className="btn btn-secondary"
               onClick={() => onNavigate("downloads")}
             >
-              View Full Transfer History
+              Open Downloads
             </button>
           </div>
 
@@ -560,36 +813,30 @@ export function SendFilesPage({
               return (
                 <div key={tx.transferId} className="info-row">
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13, fontWeight: 500, wordBreak: "break-all" }}>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: "var(--text-ivory)",
+                      }}
+                    >
                       {tx.fileName}
                     </div>
                     <div
                       style={{
                         fontSize: 11.5,
-                        color: "var(--text-muted)",
-                        fontFamily: "var(--font-mono)",
+                        color: "var(--text-secondary)",
                       }}
                     >
-                      To {shortPeerId(tx.peerId)} • {formatBytes(tx.fileSize)} •{" "}
+                      {formatBytes(tx.fileSize)} · To {shortPeerId(tx.peerId)} ·{" "}
                       {formatEpochTime(tx.completedAtMs ?? tx.createdAtMs)}
+                      {rejectionSummary ? ` · ${rejectionSummary}` : ""}
                     </div>
-                    {rejectionSummary ? (
-                      <div style={{ fontSize: 11.5, color: "var(--gold-main)", marginTop: 2 }}>
-                        {rejectionSummary}
-                      </div>
-                    ) : tx.errorReason ? (
-                      <div style={{ fontSize: 11.5, color: "var(--gold-main)", marginTop: 2 }}>
-                        {tx.errorReason}
-                      </div>
-                    ) : null}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <StatusBadge
-                      label={`SHA-256: ${tx.verificationStatus}`}
-                      tone={tx.verificationStatus === "Verified" ? "purple" : "neutral"}
-                    />
-                    <StatusBadge label={formatTransferStatusLabel(tx)} tone={badgeTone} />
-                  </div>
+                  <StatusBadge
+                    label={formatTransferStatusLabel(tx)}
+                    tone={badgeTone}
+                  />
                 </div>
               );
             })}

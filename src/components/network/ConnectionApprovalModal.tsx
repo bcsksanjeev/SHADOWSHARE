@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { ShadowGhostEmblem } from "../brand/ShadowGhostEmblem";
 import { StatusBadge } from "../common/StatusBadge";
 import type { PendingConnectionRequest } from "../../types/network";
+import { shortPeerId } from "../../utils/format";
 
 interface ConnectionApprovalModalProps {
   request: PendingConnectionRequest;
@@ -15,6 +17,8 @@ export function ConnectionApprovalModal({
   onAccept,
   onReject,
 }: ConnectionApprovalModalProps) {
+  const [showDetails, setShowDetails] = useState(false);
+
   return (
     <div
       role="dialog"
@@ -36,7 +40,7 @@ export function ConnectionApprovalModal({
         className="card"
         style={{
           width: "100%",
-          maxWidth: 520,
+          maxWidth: 490,
           borderColor: "var(--gold-border)",
           background:
             "linear-gradient(160deg, rgba(24, 24, 34, 0.98) 0%, rgba(15, 15, 22, 0.99) 100%)",
@@ -60,12 +64,16 @@ export function ConnectionApprovalModal({
               <h2
                 id="approval-modal-title"
                 className="card-title"
-                style={{ fontFamily: "var(--font-serif)", letterSpacing: "0.04em" }}
+                style={{
+                  fontFamily: "var(--font-serif)",
+                  letterSpacing: "0.03em",
+                  color: "var(--text-ivory)",
+                }}
               >
-                Incoming Peer Connection
+                Incoming Connection Request
               </h2>
               <p className="card-description">
-                SHADOWSHARE requires explicit approval before activating a peer.
+                A device wants to connect privately with you to share files.
               </p>
             </div>
           </div>
@@ -76,55 +84,87 @@ export function ConnectionApprovalModal({
           />
         </div>
 
-        <div className="info-list" style={{ marginBottom: 18 }}>
+        <div className="info-list" style={{ marginBottom: 14 }}>
           <div className="info-row">
-            <span className="info-key">Authentication</span>
-            <StatusBadge
-              label={request.authenticationStatus}
-              tone="purple"
-            />
-          </div>
-
-          <div className="info-row">
-            <span className="info-key">Remote Peer ID</span>
+            <span className="info-key">Device</span>
             <span
               className="info-value"
-              style={{
-                userSelect: "text",
-                wordBreak: "break-all",
-                textAlign: "right",
-              }}
+              style={{ color: "var(--text-ivory)", fontWeight: 600 }}
             >
-              {request.peerId}
+              {shortPeerId(request.peerId)}
             </span>
           </div>
 
           <div className="info-row">
-            <span className="info-key">Connection Route</span>
-            <StatusBadge
-              label="Direct P2P TCP"
-              tone="purple"
-            />
+            <span className="info-key">Connection</span>
+            <StatusBadge label="Encrypted Direct Link" tone="purple" />
           </div>
+        </div>
 
-          <div className="info-row">
-            <span className="info-key">Remote Multiaddress</span>
-            <span
-              className="info-value"
+        <div style={{ marginBottom: 16 }}>
+          <button
+            type="button"
+            className="home-link-btn"
+            style={{ padding: "4px 0" }}
+            onClick={() => setShowDetails((prev) => !prev)}
+            aria-expanded={showDetails}
+          >
+            {showDetails ? "Hide technical details ▴" : "Show technical details ▾"}
+          </button>
+
+          {showDetails ? (
+            <div
+              className="info-list"
               style={{
-                userSelect: "text",
-                wordBreak: "break-all",
-                textAlign: "right",
+                marginTop: 10,
+                padding: 12,
+                borderRadius: "var(--radius-sm)",
+                backgroundColor: "rgba(12, 12, 18, 0.72)",
+                border: "1px solid var(--border-subtle)",
               }}
             >
-              {request.remoteAddress}
-            </span>
-          </div>
+              <div className="info-row">
+                <span className="info-key">Authentication</span>
+                <StatusBadge
+                  label={request.authenticationStatus}
+                  tone="purple"
+                />
+              </div>
 
-          <div className="info-row">
-            <span className="info-key">Connection ID</span>
-            <span className="info-value">{request.connectionId}</span>
-          </div>
+              <div className="info-row">
+                <span className="info-key">Remote Peer ID</span>
+                <span
+                  className="info-value"
+                  style={{
+                    userSelect: "text",
+                    wordBreak: "break-all",
+                    textAlign: "right",
+                  }}
+                >
+                  {request.peerId}
+                </span>
+              </div>
+
+              <div className="info-row">
+                <span className="info-key">Remote Multiaddress</span>
+                <span
+                  className="info-value"
+                  style={{
+                    userSelect: "text",
+                    wordBreak: "break-all",
+                    textAlign: "right",
+                  }}
+                >
+                  {request.remoteAddress}
+                </span>
+              </div>
+
+              <div className="info-row">
+                <span className="info-key">Connection ID</span>
+                <span className="info-value">{request.connectionId}</span>
+              </div>
+            </div>
+          ) : null}
         </div>
 
         <div

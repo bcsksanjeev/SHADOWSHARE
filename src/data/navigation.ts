@@ -1,34 +1,49 @@
 import type { NavItem } from "../types/navigation";
 
-export const NAV_ITEMS: NavItem[] = [
+export const PRIMARY_NAV_ITEMS: NavItem[] = [
   {
-    id: "dashboard",
-    label: "Dashboard",
-    subtitle: "System overview, local node state, and quick actions",
+    id: "home",
+    label: "Home",
+    subtitle: "Your private peer-to-peer workspace and recent activity",
   },
   {
-    id: "send",
-    label: "Send Files",
-    subtitle: "Prepare and dispatch encrypted peer-to-peer transfers",
+    id: "explore",
+    label: "Explore & Share",
+    subtitle: "Send files directly to nearby or remote devices",
   },
   {
     id: "downloads",
     label: "Downloads",
-    subtitle: "Incoming file transfers and completed local saves",
+    subtitle: "Track incoming transfers, progress, and saved files",
   },
   {
-    id: "network",
-    label: "Network Explorer",
-    subtitle: "Decentralized peer discovery and connection health",
+    id: "messages",
+    label: "Messages",
+    subtitle: "Permission-based private conversations and file sharing",
   },
   {
     id: "rooms",
-    label: "Private Rooms",
-    subtitle: "Invite-only spaces for trusted peer file exchange",
+    label: "Rooms",
+    subtitle: "Invite-only group spaces for trusted collaboration",
   },
+  {
+    id: "channels",
+    label: "Channels",
+    subtitle: "Community broadcasts, updates, and shared releases",
+  },
+];
+
+export const SECONDARY_NAV_ITEMS: NavItem[] = [
   {
     id: "settings",
     label: "Settings",
-    subtitle: "Local identity, storage paths, and network preferences",
+    subtitle: "Your identity, download location, and advanced diagnostics",
+  },
+  {
+    id: "diagnostics",
+    label: "Network Diagnostics",
+    subtitle: "Nearby discovery, remote peer lookup, and connection health",
   },
 ];
+
+export const NAV_ITEMS: NavItem[] = [...PRIMARY_NAV_ITEMS, ...SECONDARY_NAV_ITEMS];
