@@ -1,6 +1,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ShadowGhostEmblem } from "../components/brand/ShadowGhostEmblem";
 import { EmptyState } from "../components/common/EmptyState";
 import {
   DownloadsIcon,
@@ -49,6 +50,26 @@ interface SendFilesPageProps {
   onNavigate: (section: NavSectionId) => void;
 }
 
+type ExploreViewMode = "overview" | "local";
+
+const GLOBAL_SWARM_CAPABILITIES = [
+  "Worldwide peer-to-peer sharing",
+  "Magnet links",
+  ".torrent files",
+  "Multi-peer downloading",
+  "Piece verification",
+  "Seeding",
+];
+
+const LOCAL_SHARING_HIGHLIGHTS = [
+  "Discover nearby devices",
+  "Connect with mutual approval",
+  "Send files directly",
+  "Multiple-file transfers",
+  "Live transfer progress",
+  "Secure direct connections",
+];
+
 function outboundStatusTone(
   status: TransferRecord["status"],
 ): "neutral" | "gold" | "purple" {
@@ -93,6 +114,9 @@ export function SendFilesPage({
   onCancelTransfer,
   onNavigate,
 }: SendFilesPageProps) {
+  const [viewMode, setViewMode] = useState<ExploreViewMode>("overview");
+  const [showLocalModal, setShowLocalModal] = useState(false);
+
   const connectedPeers = useMemo(
     () => nodeStatus?.connectedPeerDetails ?? [],
     [nodeStatus?.connectedPeerDetails],
@@ -133,7 +157,7 @@ export function SendFilesPage({
 
   // Subscribe to native Tauri file drag-and-drop events so dropped files inspect real paths.
   useEffect(() => {
-    if (!tauriRuntime) return;
+    if (!tauriRuntime || viewMode !== "local") return;
     let active = true;
     let unlisten: (() => void) | null = null;
 
@@ -182,7 +206,7 @@ export function SendFilesPage({
         unlisten();
       }
     };
-  }, [tauriRuntime, mergeStagedFiles]);
+  }, [tauriRuntime, viewMode, mergeStagedFiles]);
 
   useEffect(() => {
     if (connectedPeers.length === 0) {
@@ -277,413 +301,217 @@ export function SendFilesPage({
   const anySending = Object.keys(sendingPaths).length > 0;
   const displayedError = localError ?? transferError ?? networkError;
 
+  const enterLocalWorkspace = () => {
+    setShowLocalModal(false);
+    setViewMode("local");
+  };
+
+  const localStatusSummary =
+    connectedPeers.length > 0
+      ? `${connectedPeers.length} connected · ${availableDiscoveredPeers.length} nearby`
+      : discoveryActive
+        ? availableDiscoveredPeers.length > 0
+          ? `${availableDiscoveredPeers.length} nearby device${availableDiscoveredPeers.length === 1 ? "" : "s"}`
+          : "Discovering nearby devices"
+        : "Ready for nearby transfers";
+
   return (
     <div className="stack-lg">
-      {/* 1. Header with Local vs Global P2P Sharing distinction */}
-      <section className="explore-header-card">
-        <div>
-          <h2 className="explore-header-title">Explore &amp; Share</h2>
-          <p className="explore-header-sub">
-            Discover devices and share files across your network.
-          </p>
-        </div>
-
-        <div className="explore-scope-pills">
-          <div className="explore-scope-pill is-local">
-            <NetworkIcon width={15} height={15} />
-            <span>
-              <strong>Local Sharing</strong> ·{" "}
-              {discoveryActive ? "Discovering" : "Ready"}
-            </span>
-          </div>
-          <div className="explore-scope-pill">
-            <ExploreIcon width={15} height={15} />
-            <span>
-              <strong>Global P2P Sharing</strong> · Engine Pending
-            </span>
-          </div>
-        </div>
-      </section>
-
-      {displayedError ? (
-        <div
-          style={{
-            padding: "11px 14px",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--gold-border)",
-            backgroundColor: "var(--gold-wash)",
-            color: "var(--gold-main)",
-            fontSize: 12.5,
-          }}
-        >
-          {displayedError}
-        </div>
-      ) : null}
-
-      {/* 2. Nearby & Connected Devices (Main Prominent Section) */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Nearby &amp; Connected Devices</h2>
-            <p className="card-description">
-              Connect to available devices with explicit mutual approval, then
-              send files directly.
-            </p>
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              gap: 10,
-            }}
+      {viewMode === "overview" ? (
+        <>
+          {/* 1. Global P2P Sharing — Primary Hero Feature */}
+          <section
+            className="explore-global-hero"
+            aria-label="Global P2P Sharing"
           >
-            <StatusBadge
-              label={`${connectedPeers.length} Connected · ${availableDiscoveredPeers.length} Nearby`}
-              tone={connectedPeers.length > 0 ? "purple" : "neutral"}
-            />
-            <button
-              type="button"
-              className="home-link-btn"
-              onClick={() => onNavigate("diagnostics")}
-            >
-              Diagnostics →
-            </button>
-            <button
-              type="button"
-              className={discoveryActive ? "btn btn-secondary" : "btn btn-primary"}
-              disabled={networkActionBusy}
-              onClick={discoveryActive ? onStopDiscovery : onStartDiscovery}
-            >
-              {networkActionBusy
-                ? "Updating..."
-                : discoveryActive
-                  ? "Pause Discovery"
-                  : "Find Nearby Devices"}
-            </button>
-          </div>
-        </div>
-
-        {connectedPeers.length === 0 && availableDiscoveredPeers.length === 0 ? (
-          <EmptyState
-            icon={<NetworkIcon />}
-            title={
-              discoveryActive
-                ? "Searching for nearby devices..."
-                : "No devices discovered yet"
-            }
-            description={
-              discoveryActive
-                ? "Keep SHADOWSHARE open and discovering on your other device on the same network."
-                : "Start local discovery to find nearby devices ready to receive files."
-            }
-            action={
-              !discoveryActive ? (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={networkActionBusy}
-                  onClick={onStartDiscovery}
-                >
-                  Find Nearby Devices
-                </button>
-              ) : undefined
-            }
-          />
-        ) : (
-          <div className="explore-devices-grid">
-            {connectedPeers.map((peer) => {
-              const isSelected = peer.peerId === selectedPeerId;
-              const stageInfo = translateConnectionStage(peer.stage, "Connected");
-              const matchingDiscovery = discoveredPeers.find(
-                (d) => d.peerId === peer.peerId,
-              );
-              return (
-                <article
-                  key={`connected-${peer.peerId}`}
-                  className={`explore-device-card is-connected ${
-                    isSelected ? "is-selected" : ""
-                  }`}
-                >
-                  <div className="explore-device-top">
-                    <div style={{ display: "flex", gap: 10, minWidth: 0 }}>
-                      <span className="explore-device-avatar" aria-hidden="true">
-                        <UserIdentityIcon />
-                      </span>
-                      <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 600,
-                            color: isSelected
-                              ? "var(--gold-main)"
-                              : "var(--text-ivory)",
-                          }}
-                        >
-                          Device · {shortPeerId(peer.peerId)}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: "var(--text-secondary)",
-                            marginTop: 2,
-                          }}
-                        >
-                          {describeDeviceOrigin(matchingDiscovery?.discoverySource)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <StatusBadge label={stageInfo.label} tone={stageInfo.tone} />
-                  </div>
-
-                  <div className="explore-device-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ flex: 1, padding: "7px 12px", fontSize: 12 }}
-                      onClick={() => handleFocusSendForPeer(peer.peerId)}
-                    >
-                      {isSelected ? "Selected to Send" : "Send Files"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ padding: "7px 12px", fontSize: 12 }}
-                      onClick={() => onDisconnectPeer(peer.peerId)}
-                    >
-                      Disconnect
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-
-            {availableDiscoveredPeers.map((peer) => {
-              const attempt = connectionStates.find(
-                (s) => s.peerId === peer.peerId,
-              );
-              const stageInfo = translateConnectionStage(
-                attempt?.stage,
-                attempt?.state,
-              );
-              const isBusy =
-                Boolean(connectingPeerIds[peer.peerId]) ||
-                attempt?.state === "Connecting" ||
-                attempt?.state === "PendingApproval";
-
-              return (
-                <article
-                  key={`nearby-${peer.peerId}`}
-                  className="explore-device-card"
-                >
-                  <div className="explore-device-top">
-                    <div style={{ display: "flex", gap: 10, minWidth: 0 }}>
-                      <span className="explore-device-avatar" aria-hidden="true">
-                        <UserIdentityIcon />
-                      </span>
-                      <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 600,
-                            color: "var(--text-ivory)",
-                          }}
-                        >
-                          Device · {shortPeerId(peer.peerId)}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: "var(--text-secondary)",
-                            marginTop: 2,
-                          }}
-                        >
-                          {describeDeviceOrigin(peer.discoverySource)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <StatusBadge label={stageInfo.label} tone={stageInfo.tone} />
-                  </div>
-
-                  <div className="explore-device-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ width: "100%", padding: "7px 12px", fontSize: 12 }}
-                      disabled={isBusy}
-                      onClick={() => onConnectPeer(peer.peerId)}
-                    >
-                      {isBusy ? "Connecting..." : "Connect"}
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 3. Send Files Directly + 4. Global P2P Swarm */}
-      <div className="explore-workspace-grid">
-        {/* Send Files Directly */}
-        <section
-          ref={sendWorkspaceRef}
-          className="card"
-          aria-label="Send Files Directly"
-        >
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">Send Files Directly</h2>
-              <p className="card-description">
-                {selectedPeerId
-                  ? `Recipient: Device · ${shortPeerId(selectedPeerId)}`
-                  : "Select a connected device above to enable sending."}
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={pickingFiles}
-              onClick={() => void handleSelectFiles()}
-            >
-              {pickingFiles ? "Opening..." : "Select Files"}
-            </button>
-          </div>
-
-          <div
-            className={`explore-dropzone ${isDragOver ? "is-drag-over" : ""}`}
-          >
-            <span className="empty-state-icon" aria-hidden="true">
-              <SendIcon />
-            </span>
-            <div
-              style={{
-                fontSize: 14,
-                fontWeight: 600,
-                color: "var(--text-ivory)",
-              }}
-            >
-              {tauriRuntime
-                ? "Drop files here or browse from your computer"
-                : "Select files from your computer"}
-            </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              {tauriRuntime
-                ? "Drag-and-drop and native multi-file selection are supported. Receiver approval is always required."
-                : "Run inside the desktop app to enable native drag-and-drop and file selection."}
-            </div>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              style={{ marginTop: 4 }}
-              disabled={pickingFiles}
-              onClick={() => void handleSelectFiles()}
-            >
-              {pickingFiles ? "Opening..." : "Select Files"}
-            </button>
-          </div>
-
-          {stagedFiles.length > 0 ? (
-            <div style={{ marginTop: 16 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  marginBottom: 10,
-                }}
-              >
-                <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                  {stagedFiles.length}{" "}
-                  {stagedFiles.length === 1 ? "file" : "files"} staged (
-                  {formatBytes(totalStagedBytes)})
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!selectedPeerId || anySending}
-                  onClick={() => void handleSendAll()}
-                >
-                  {anySending
-                    ? "Sending..."
-                    : `Send ${stagedFiles.length === 1 ? "File" : "Files"}`}
-                </button>
+            <div className="explore-global-hero-top">
+              <div>
+                <StatusBadge label="Primary Ecosystem · Engine Pending" tone="gold" />
+                <h2 className="explore-global-title">Global P2P Sharing</h2>
+                <p className="explore-global-subtitle">
+                  Share and download across a worldwide decentralized swarm with
+                  magnet links, .torrent files, verified pieces, and direct
+                  peer-to-peer seeding.
+                </p>
               </div>
 
-              <div className="info-list">
-                {stagedFiles.map((file) => (
-                  <div
-                    key={file.path}
+              <div className="explore-global-visual" aria-hidden="true">
+                <ShadowGhostEmblem size={52} />
+                <svg viewBox="0 0 210 56" width="100%" height="56">
+                  <g fill="rgba(148, 119, 212, 0.45)">
+                    <circle cx="24" cy="28" r="2.5" />
+                    <circle cx="56" cy="14" r="2.5" />
+                    <circle cx="96" cy="34" r="2.5" />
+                    <circle cx="132" cy="16" r="2.5" />
+                    <circle cx="168" cy="30" r="2.5" />
+                    <circle cx="192" cy="18" r="2.5" />
+                  </g>
+                  <path
+                    d="M24 28 Q 62 6 96 34 T 168 30 L 192 18"
+                    fill="none"
+                    stroke="rgba(194, 160, 90, 0.55)"
+                    strokeWidth="1.35"
+                    strokeDasharray="3 3"
+                  />
+                </svg>
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: "var(--gold-main)",
+                    letterSpacing: "0.06em",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  Decentralized Global Swarm
+                </span>
+              </div>
+            </div>
+
+            <div className="explore-capability-pills">
+              {GLOBAL_SWARM_CAPABILITIES.map((cap) => (
+                <div key={cap} className="explore-capability-item">
+                  <span className="explore-capability-dot" aria-hidden="true" />
+                  <span>{cap}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="explore-swarm-actions">
+              <button
+                type="button"
+                className="home-action-tile is-unavailable"
+                disabled
+                title="Magnet link downloads will activate once the BitTorrent backend is implemented"
+              >
+                <div className="home-action-head">
+                  <span className="home-action-icon" aria-hidden="true">
+                    <ExploreIcon />
+                  </span>
+                  <span className="home-action-tag">Engine Pending</span>
+                </div>
+                <div>
+                  <div className="home-action-title">Add Magnet Link</div>
+                  <div className="home-action-desc">
+                    Start a multi-peer swarm download from a magnet URI.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="home-action-tile is-unavailable"
+                disabled
+                title=".torrent support will activate once the BitTorrent backend is implemented"
+              >
+                <div className="home-action-head">
+                  <span className="home-action-icon" aria-hidden="true">
+                    <DownloadsIcon />
+                  </span>
+                  <span className="home-action-tag">Engine Pending</span>
+                </div>
+                <div>
+                  <div className="home-action-title">Open .torrent File</div>
+                  <div className="home-action-desc">
+                    Load torrent metadata and verify pieces as they arrive.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="home-action-tile is-unavailable"
+                disabled
+                title="Torrent creation will activate once the BitTorrent backend is implemented"
+              >
+                <div className="home-action-head">
+                  <span className="home-action-icon" aria-hidden="true">
+                    <SendIcon />
+                  </span>
+                  <span className="home-action-tag">Engine Pending</span>
+                </div>
+                <div>
+                  <div className="home-action-title">Create Torrent</div>
+                  <div className="home-action-desc">
+                    Package files and seed directly to peers worldwide.
+                  </div>
+                </div>
+              </button>
+            </div>
+          </section>
+
+          {/* 2. Local Network Sharing — Compact Secondary Feature */}
+          <button
+            type="button"
+            className="explore-local-card"
+            onClick={() => setShowLocalModal(true)}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <span className="explore-device-avatar" aria-hidden="true">
+                <NetworkIcon />
+              </span>
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
                     style={{
-                      padding: "10px 12px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-subtle)",
-                      backgroundColor: "var(--bg-elevated)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
+                      fontSize: 15,
+                      fontWeight: 600,
+                      color: "var(--text-ivory)",
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontSize: 13,
-                          fontWeight: 600,
-                          color: "var(--text-ivory)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {file.fileName}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          color: "var(--text-secondary)",
-                          marginTop: 2,
-                        }}
-                      >
-                        {formatBytes(file.fileSize)} · {file.fileType}
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      style={{ padding: "5px 10px", fontSize: 11.5, flexShrink: 0 }}
-                      disabled={Boolean(sendingPaths[file.path])}
-                      onClick={() => handleRemoveStaged(file.path)}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
+                    Local Network Sharing
+                  </span>
+                  <StatusBadge
+                    label={localStatusSummary}
+                    tone={connectedPeers.length > 0 ? "purple" : "neutral"}
+                  />
+                </div>
+                <p
+                  style={{
+                    fontSize: 12.5,
+                    color: "var(--text-secondary)",
+                    marginTop: 3,
+                  }}
+                >
+                  Discover nearby devices on your Wi-Fi or LAN and send files
+                  directly with mutual approval.
+                </p>
               </div>
             </div>
-          ) : null}
 
-          {activeOutbound.length > 0 ? (
-            <div
-              style={{
-                marginTop: 18,
-                paddingTop: 14,
-                borderTop: "1px solid var(--border-subtle)",
-              }}
+            <span
+              className="btn btn-secondary"
+              style={{ flexShrink: 0, pointerEvents: "none" }}
             >
-              <div
-                style={{
-                  fontSize: 12,
-                  fontWeight: 600,
-                  color: "var(--text-ivory)",
-                  marginBottom: 10,
-                }}
-              >
-                Active Outbound Transfers ({activeOutbound.length})
+              Open Local Sharing →
+            </span>
+          </button>
+
+          {/* Active Outbound Transfers summary if any transfer is currently running */}
+          {activeOutbound.length > 0 ? (
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">
+                    Active Outbound Transfers ({activeOutbound.length})
+                  </h2>
+                  <p className="card-description">
+                    Real-time device-to-device sending progress.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setViewMode("local")}
+                >
+                  Manage in Local Workspace
+                </button>
               </div>
               <div className="info-list">
                 {activeOutbound.map((tx) => {
@@ -704,48 +532,23 @@ export function SendFilesPage({
                           gap: 10,
                         }}
                       >
-                        <div style={{ minWidth: 0 }}>
-                          <div
-                            style={{
-                              fontSize: 13,
-                              fontWeight: 600,
-                              color: "var(--text-ivory)",
-                            }}
-                          >
-                            {tx.fileName}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11.5,
-                              color: "var(--text-secondary)",
-                            }}
-                          >
-                            To Device · {shortPeerId(tx.peerId)} ·{" "}
-                            {formatBytes(tx.bytesTransferred)} /{" "}
-                            {formatBytes(tx.fileSize)} ({pct}%)
-                          </div>
-                        </div>
-                        <div
+                        <span
                           style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 8,
-                            flexShrink: 0,
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "var(--text-ivory)",
                           }}
                         >
-                          <StatusBadge
-                            label={formatTransferStatusLabel(tx)}
-                            tone={outboundStatusTone(tx.status)}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-secondary"
-                            style={{ padding: "5px 10px", fontSize: 11.5 }}
-                            onClick={() => void onCancelTransfer(tx.transferId)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
+                          {tx.fileName}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: "4px 10px", fontSize: 11.5 }}
+                          onClick={() => void onCancelTransfer(tx.transferId)}
+                        >
+                          Cancel
+                        </button>
                       </div>
                       <div className="home-progress-track">
                         <div
@@ -762,93 +565,559 @@ export function SendFilesPage({
                         }}
                       >
                         <span>
-                          Speed: {formatTransferSpeed(tx.speedBytesPerSec)}
+                          {formatBytes(tx.bytesTransferred)} /{" "}
+                          {formatBytes(tx.fileSize)} ({pct}%)
                         </span>
-                        <span>ETA: {formatEta(tx.etaSeconds)}</span>
+                        <span>
+                          {formatTransferSpeed(tx.speedBytesPerSec)} ·{" "}
+                          {formatEta(tx.etaSeconds)}
+                        </span>
                       </div>
                     </div>
                   );
                 })}
               </div>
-            </div>
+            </section>
           ) : null}
-        </section>
-
-        {/* Global P2P Swarm */}
-        <section className="card explore-swarm-card" aria-label="Global P2P Swarm">
-          <div className="card-header">
+        </>
+      ) : (
+        /* Local Sharing Workspace — Full Existing Functionality Preserved */
+        <>
+          <section className="explore-header-card">
             <div>
-              <h2 className="card-title">Global P2P Swarm</h2>
-              <p className="card-description">
-                Magnet links, .torrent files, and swarm seeding.
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  marginBottom: 4,
+                }}
+              >
+                <button
+                  type="button"
+                  className="home-link-btn"
+                  style={{ padding: "2px 6px" }}
+                  onClick={() => setViewMode("overview")}
+                >
+                  ← Back to Explore &amp; Share
+                </button>
+                <StatusBadge
+                  label={discoveryActive ? "Discovering" : "Ready"}
+                  tone={discoveryActive ? "purple" : "neutral"}
+                />
+              </div>
+              <h2 className="explore-header-title">Local Network Sharing</h2>
+              <p className="explore-header-sub">
+                Discover nearby devices, connect with mutual approval, and send
+                files directly.
               </p>
             </div>
-            <StatusBadge label="Engine Pending" tone="neutral" />
-          </div>
 
-          <div className="explore-swarm-list">
-            <button
-              type="button"
-              className="home-action-tile is-unavailable"
-              disabled
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 10,
+              }}
             >
-              <div className="home-action-head">
-                <span className="home-action-icon" aria-hidden="true">
-                  <ExploreIcon />
-                </span>
-                <span className="home-action-tag">Engine Pending</span>
-              </div>
+              <button
+                type="button"
+                className="home-link-btn"
+                onClick={() => onNavigate("diagnostics")}
+              >
+                Diagnostics →
+              </button>
+              <button
+                type="button"
+                className={
+                  discoveryActive ? "btn btn-secondary" : "btn btn-primary"
+                }
+                disabled={networkActionBusy}
+                onClick={discoveryActive ? onStopDiscovery : onStartDiscovery}
+              >
+                {networkActionBusy
+                  ? "Updating..."
+                  : discoveryActive
+                    ? "Pause Discovery"
+                    : "Find Nearby Devices"}
+              </button>
+            </div>
+          </section>
+
+          {displayedError ? (
+            <div
+              style={{
+                padding: "11px 14px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--gold-border)",
+                backgroundColor: "var(--gold-wash)",
+                color: "var(--gold-main)",
+                fontSize: 12.5,
+              }}
+            >
+              {displayedError}
+            </div>
+          ) : null}
+
+          {/* Nearby & Connected Devices */}
+          <section className="card">
+            <div className="card-header">
               <div>
-                <div className="home-action-title">Add Magnet Link</div>
-                <div className="home-action-desc">
-                  Paste a magnet link once the BitTorrent engine is enabled.
+                <h2 className="card-title">Nearby &amp; Connected Devices</h2>
+                <p className="card-description">
+                  Connect to available devices with explicit approval before
+                  sending files.
+                </p>
+              </div>
+              <StatusBadge
+                label={`${connectedPeers.length} Connected · ${availableDiscoveredPeers.length} Nearby`}
+                tone={connectedPeers.length > 0 ? "purple" : "neutral"}
+              />
+            </div>
+
+            {connectedPeers.length === 0 &&
+            availableDiscoveredPeers.length === 0 ? (
+              <EmptyState
+                icon={<NetworkIcon />}
+                title={
+                  discoveryActive
+                    ? "Searching for nearby devices..."
+                    : "No devices discovered yet"
+                }
+                description={
+                  discoveryActive
+                    ? "Keep SHADOWSHARE open and discovering on your other device on the same network."
+                    : "Start local discovery to find nearby devices ready to receive files."
+                }
+                action={
+                  !discoveryActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={networkActionBusy}
+                      onClick={onStartDiscovery}
+                    >
+                      Find Nearby Devices
+                    </button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="explore-devices-grid">
+                {connectedPeers.map((peer) => {
+                  const isSelected = peer.peerId === selectedPeerId;
+                  const stageInfo = translateConnectionStage(
+                    peer.stage,
+                    "Connected",
+                  );
+                  const matchingDiscovery = discoveredPeers.find(
+                    (d) => d.peerId === peer.peerId,
+                  );
+                  return (
+                    <article
+                      key={`connected-${peer.peerId}`}
+                      className={`explore-device-card is-connected ${
+                        isSelected ? "is-selected" : ""
+                      }`}
+                    >
+                      <div className="explore-device-top">
+                        <div style={{ display: "flex", gap: 10, minWidth: 0 }}>
+                          <span
+                            className="explore-device-avatar"
+                            aria-hidden="true"
+                          >
+                            <UserIdentityIcon />
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: 13.5,
+                                fontWeight: 600,
+                                color: isSelected
+                                  ? "var(--gold-main)"
+                                  : "var(--text-ivory)",
+                              }}
+                            >
+                              Device · {shortPeerId(peer.peerId)}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                marginTop: 2,
+                              }}
+                            >
+                              {describeDeviceOrigin(
+                                matchingDiscovery?.discoverySource,
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <StatusBadge
+                          label={stageInfo.label}
+                          tone={stageInfo.tone}
+                        />
+                      </div>
+
+                      <div className="explore-device-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ flex: 1, padding: "7px 12px", fontSize: 12 }}
+                          onClick={() => handleFocusSendForPeer(peer.peerId)}
+                        >
+                          {isSelected ? "Selected to Send" : "Send Files"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          style={{ padding: "7px 12px", fontSize: 12 }}
+                          onClick={() => onDisconnectPeer(peer.peerId)}
+                        >
+                          Disconnect
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+
+                {availableDiscoveredPeers.map((peer) => {
+                  const attempt = connectionStates.find(
+                    (s) => s.peerId === peer.peerId,
+                  );
+                  const stageInfo = translateConnectionStage(
+                    attempt?.stage,
+                    attempt?.state,
+                  );
+                  const isBusy =
+                    Boolean(connectingPeerIds[peer.peerId]) ||
+                    attempt?.state === "Connecting" ||
+                    attempt?.state === "PendingApproval";
+
+                  return (
+                    <article
+                      key={`nearby-${peer.peerId}`}
+                      className="explore-device-card"
+                    >
+                      <div className="explore-device-top">
+                        <div style={{ display: "flex", gap: 10, minWidth: 0 }}>
+                          <span
+                            className="explore-device-avatar"
+                            aria-hidden="true"
+                          >
+                            <UserIdentityIcon />
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: 13.5,
+                                fontWeight: 600,
+                                color: "var(--text-ivory)",
+                              }}
+                            >
+                              Device · {shortPeerId(peer.peerId)}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                marginTop: 2,
+                              }}
+                            >
+                              {describeDeviceOrigin(peer.discoverySource)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <StatusBadge
+                          label={stageInfo.label}
+                          tone={stageInfo.tone}
+                        />
+                      </div>
+
+                      <div className="explore-device-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{
+                            width: "100%",
+                            padding: "7px 12px",
+                            fontSize: 12,
+                          }}
+                          disabled={isBusy}
+                          onClick={() => onConnectPeer(peer.peerId)}
+                        >
+                          {isBusy ? "Connecting..." : "Connect"}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Send Files Directly */}
+          <section
+            ref={sendWorkspaceRef}
+            className="card"
+            aria-label="Send Files Directly"
+          >
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">Send Files Directly</h2>
+                <p className="card-description">
+                  {selectedPeerId
+                    ? `Recipient: Device · ${shortPeerId(selectedPeerId)}`
+                    : "Select a connected device above to enable sending."}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={pickingFiles}
+                onClick={() => void handleSelectFiles()}
+              >
+                {pickingFiles ? "Opening..." : "Select Files"}
+              </button>
+            </div>
+
+            <div
+              className={`explore-dropzone ${isDragOver ? "is-drag-over" : ""}`}
+            >
+              <span className="empty-state-icon" aria-hidden="true">
+                <SendIcon />
+              </span>
+              <div
+                style={{
+                  fontSize: 14,
+                  fontWeight: 600,
+                  color: "var(--text-ivory)",
+                }}
+              >
+                {tauriRuntime
+                  ? "Drop files here or browse from your computer"
+                  : "Select files from your computer"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                {tauriRuntime
+                  ? "Drag-and-drop and native multi-file selection are supported. Receiver approval is always required."
+                  : "Run inside the desktop app to enable native drag-and-drop and file selection."}
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ marginTop: 4 }}
+                disabled={pickingFiles}
+                onClick={() => void handleSelectFiles()}
+              >
+                {pickingFiles ? "Opening..." : "Select Files"}
+              </button>
+            </div>
+
+            {stagedFiles.length > 0 ? (
+              <div style={{ marginTop: 16 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    marginBottom: 10,
+                  }}
+                >
+                  <span
+                    style={{ fontSize: 12.5, color: "var(--text-secondary)" }}
+                  >
+                    {stagedFiles.length}{" "}
+                    {stagedFiles.length === 1 ? "file" : "files"} staged (
+                    {formatBytes(totalStagedBytes)})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!selectedPeerId || anySending}
+                    onClick={() => void handleSendAll()}
+                  >
+                    {anySending
+                      ? "Sending..."
+                      : `Send ${stagedFiles.length === 1 ? "File" : "Files"}`}
+                  </button>
+                </div>
+
+                <div className="info-list">
+                  {stagedFiles.map((file) => (
+                    <div
+                      key={file.path}
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-subtle)",
+                        backgroundColor: "var(--bg-elevated)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "var(--text-ivory)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {file.fileName}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            marginTop: 2,
+                          }}
+                        >
+                          {formatBytes(file.fileSize)} · {file.fileType}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "5px 10px",
+                          fontSize: 11.5,
+                          flexShrink: 0,
+                        }}
+                        disabled={Boolean(sendingPaths[file.path])}
+                        onClick={() => handleRemoveStaged(file.path)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
-            </button>
+            ) : null}
 
-            <button
-              type="button"
-              className="home-action-tile is-unavailable"
-              disabled
-            >
-              <div className="home-action-head">
-                <span className="home-action-icon" aria-hidden="true">
-                  <DownloadsIcon />
-                </span>
-                <span className="home-action-tag">Engine Pending</span>
-              </div>
-              <div>
-                <div className="home-action-title">Open .torrent File</div>
-                <div className="home-action-desc">
-                  Load a torrent file once the BitTorrent engine is enabled.
+            {activeOutbound.length > 0 ? (
+              <div
+                style={{
+                  marginTop: 18,
+                  paddingTop: 14,
+                  borderTop: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "var(--text-ivory)",
+                    marginBottom: 10,
+                  }}
+                >
+                  Active Outbound Transfers ({activeOutbound.length})
+                </div>
+                <div className="info-list">
+                  {activeOutbound.map((tx) => {
+                    const pct =
+                      tx.fileSize > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (tx.bytesTransferred / tx.fileSize) * 100,
+                            ),
+                          )
+                        : 0;
+                    return (
+                      <div key={tx.transferId} className="home-transfer-row">
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: 13,
+                                fontWeight: 600,
+                                color: "var(--text-ivory)",
+                              }}
+                            >
+                              {tx.fileName}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              To Device · {shortPeerId(tx.peerId)} ·{" "}
+                              {formatBytes(tx.bytesTransferred)} /{" "}
+                              {formatBytes(tx.fileSize)} ({pct}%)
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <StatusBadge
+                              label={formatTransferStatusLabel(tx)}
+                              tone={outboundStatusTone(tx.status)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ padding: "5px 10px", fontSize: 11.5 }}
+                              onClick={() =>
+                                void onCancelTransfer(tx.transferId)
+                              }
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                        <div className="home-progress-track">
+                          <div
+                            className="home-progress-fill"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <span>
+                            Speed: {formatTransferSpeed(tx.speedBytesPerSec)}
+                          </span>
+                          <span>ETA: {formatEta(tx.etaSeconds)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
-            </button>
+            ) : null}
+          </section>
+        </>
+      )}
 
-            <button
-              type="button"
-              className="home-action-tile is-unavailable"
-              disabled
-            >
-              <div className="home-action-head">
-                <span className="home-action-icon" aria-hidden="true">
-                  <SendIcon />
-                </span>
-                <span className="home-action-tag">Engine Pending</span>
-              </div>
-              <div>
-                <div className="home-action-title">Create Torrent</div>
-                <div className="home-action-desc">
-                  Package local files for global swarm sharing in a future
-                  release.
-                </div>
-              </div>
-            </button>
-          </div>
-        </section>
-      </div>
-
-      {/* 5. Recent Transfers */}
+      {/* Recent Transfers (always visible for real outbound records) */}
       <section className="card">
         <div className="card-header">
           <div>
@@ -924,6 +1193,110 @@ export function SendFilesPage({
           </div>
         )}
       </section>
+
+      {/* LOCAL NETWORK SHARING Modal Overlay */}
+      {showLocalModal ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="local-sharing-modal-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 990,
+            backgroundColor: "rgba(6, 6, 10, 0.78)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              width: "100%",
+              maxWidth: 520,
+              borderColor: "var(--gold-border)",
+              background:
+                "linear-gradient(160deg, rgba(24, 24, 34, 0.98) 0%, rgba(15, 15, 22, 0.99) 100%)",
+              boxShadow: "0 20px 60px rgba(0, 0, 0, 0.68)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 14,
+                paddingBottom: 14,
+                borderBottom: "1px solid var(--border-subtle)",
+                marginBottom: 16,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <ShadowGhostEmblem size={40} />
+                <div>
+                  <h2
+                    id="local-sharing-modal-title"
+                    className="card-title"
+                    style={{
+                      fontFamily: "var(--font-serif)",
+                      letterSpacing: "0.08em",
+                      color: "var(--text-ivory)",
+                    }}
+                  >
+                    LOCAL NETWORK SHARING
+                  </h2>
+                  <p className="card-description">
+                    Fast, encrypted peer-to-peer transfers across your local
+                    network.
+                  </p>
+                </div>
+              </div>
+              <StatusBadge label={localStatusSummary} tone="purple" />
+            </div>
+
+            <div className="info-list" style={{ marginBottom: 18 }}>
+              {LOCAL_SHARING_HIGHLIGHTS.map((item) => (
+                <div key={item} className="info-row">
+                  <span className="info-key" style={{ color: "var(--text-ivory)" }}>
+                    {item}
+                  </span>
+                  <span
+                    className="explore-capability-dot"
+                    aria-hidden="true"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 10,
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowLocalModal(false)}
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={enterLocalWorkspace}
+              >
+                Open Local Sharing Workspace
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -804,3 +804,126 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Explore & Share Refinement: Global P2P Hero + Secondary Local Card */
+.explore-global-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--purple-border);
+  background:
+    radial-gradient(circle at 82% 28%, rgba(148, 119, 212, 0.24), transparent 46%),
+    radial-gradient(circle at 20% 85%, rgba(194, 160, 90, 0.08), transparent 44%),
+    linear-gradient(135deg, #161423 0%, #101018 55%, #171327 100%);
+  padding: 28px 28px 24px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.explore-global-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.explore-global-title {
+  font-family: var(--font-serif);
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-ivory);
+  margin-top: 6px;
+}
+
+.explore-global-subtitle {
+  font-size: 14px;
+  color: var(--text-secondary);
+  max-width: 540px;
+  margin-top: 6px;
+  line-height: 1.55;
+}
+
+.explore-global-visual {
+  width: 240px;
+  flex-shrink: 0;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(194, 160, 90, 0.22);
+  background: radial-gradient(circle at 50% 45%, rgba(108, 74, 182, 0.2), rgba(12, 12, 18, 0.72));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.explore-capability-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.explore-capability-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background-color: rgba(14, 14, 22, 0.72);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-ivory);
+}
+
+.explore-capability-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--gold-main);
+  flex-shrink: 0;
+}
+
+.explore-swarm-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.explore-local-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  width: 100%;
+  text-align: left;
+  padding: 18px 22px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(20, 20, 29, 0.94) 0%, rgba(15, 15, 22, 0.98) 100%);
+  border: 1px solid var(--border-default);
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.explore-local-card:hover {
+  border-color: var(--gold-border);
+  background: linear-gradient(135deg, rgba(27, 25, 38, 0.98) 0%, rgba(17, 17, 25, 0.99) 100%);
+  transform: translateY(-1px);
+}
+
+@media (max-width: 900px) {
+  .explore-global-hero-top {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .explore-capability-pills,
+  .explore-swarm-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .explore-local-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
