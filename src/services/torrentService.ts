@@ -1,8 +1,12 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  CreatedTorrentInfo,
+  CreateTorrentSourcePreview,
+  NatConnectivityDiagnostics,
   TorrentEngineSnapshot,
   TorrentMetadataPreview,
+  TorrentPeersSnapshot,
   TorrentRecord,
 } from "../types/torrent";
 
@@ -105,4 +109,138 @@ export async function setTorrentSeedingEnabled(
   return invoke<TorrentEngineSnapshot>("set_torrent_seeding_enabled", {
     enabled,
   });
+}
+
+export async function startSeedingTorrent(id: number): Promise<TorrentRecord> {
+  ensureTauriRuntime();
+  return invoke<TorrentRecord>("start_seeding_torrent", { id });
+}
+
+export async function stopSeedingTorrent(id: number): Promise<TorrentRecord> {
+  ensureTauriRuntime();
+  return invoke<TorrentRecord>("stop_seeding_torrent", { id });
+}
+
+export async function pickCreateTorrentSourceNative(
+  directory: boolean,
+): Promise<string | null> {
+  ensureTauriRuntime();
+  const selection = await open({
+    multiple: false,
+    directory,
+    title: directory ? "Select folder to share" : "Select file to share",
+  });
+  if (!selection) return null;
+  return Array.isArray(selection) ? (selection[0] ?? null) : selection;
+}
+
+export async function pickSaveTorrentPathNative(
+  defaultFileName: string,
+): Promise<string | null> {
+  ensureTauriRuntime();
+  const safeDefault = defaultFileName.endsWith(".torrent")
+    ? defaultFileName
+    : `${defaultFileName}.torrent`;
+  const target = await save({
+    title: "Save Torrent File",
+    defaultPath: safeDefault,
+    filters: [{ name: "BitTorrent Metadata", extensions: ["torrent"] }],
+  });
+  return target ?? null;
+}
+
+export async function inspectCreateTorrentSource(
+  sourcePath: string,
+): Promise<CreateTorrentSourcePreview> {
+  ensureTauriRuntime();
+  return invoke<CreateTorrentSourcePreview>("inspect_create_torrent_source", {
+    sourcePath,
+  });
+}
+
+export async function createTorrentPackage(params: {
+  sourcePath: string;
+  customName?: string | null;
+  pieceLengthBytes?: number | null;
+  trackers: string[];
+}): Promise<CreatedTorrentInfo> {
+  ensureTauriRuntime();
+  return invoke<CreatedTorrentInfo>("create_torrent_package", {
+    sourcePath: params.sourcePath,
+    customName: params.customName ?? null,
+    pieceLengthBytes: params.pieceLengthBytes ?? null,
+    trackers: params.trackers,
+  });
+}
+
+export async function saveCreatedTorrentFile(
+  infoHash: string,
+  destinationPath: string,
+): Promise<string> {
+  ensureTauriRuntime();
+  return invoke<string>("save_created_torrent_file", {
+    infoHash,
+    destinationPath,
+  });
+}
+
+export async function startSeedingCreatedTorrent(
+  infoHash: string,
+): Promise<TorrentRecord> {
+  ensureTauriRuntime();
+  return invoke<TorrentRecord>("start_seeding_created_torrent", { infoHash });
+}
+
+export async function refreshTorrentPeers(id: number): Promise<TorrentRecord> {
+  ensureTauriRuntime();
+  return invoke<TorrentRecord>("refresh_torrent_peers", { id });
+}
+
+export async function getTorrentPeers(
+  id: number,
+): Promise<TorrentPeersSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentPeersSnapshot>("get_torrent_peers", { id });
+}
+
+export async function setTorrentUploadLimit(
+  limitBps: number | null,
+): Promise<TorrentEngineSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentEngineSnapshot>("set_torrent_upload_limit", {
+    limitBps,
+  });
+}
+
+export async function pauseAllTorrentSeeding(): Promise<TorrentEngineSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentEngineSnapshot>("pause_all_torrent_seeding");
+}
+
+export async function resumeAllTorrentSeeding(): Promise<TorrentEngineSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentEngineSnapshot>("resume_all_torrent_seeding");
+}
+
+export async function checkTorrentConnectivity(): Promise<NatConnectivityDiagnostics> {
+  ensureTauriRuntime();
+  return invoke<NatConnectivityDiagnostics>("check_torrent_connectivity");
+}
+
+export async function addManualTorrentPeer(
+  id: number,
+  peerAddr: string,
+): Promise<TorrentPeersSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentPeersSnapshot>("add_manual_torrent_peer", {
+    id,
+    peerAddr,
+  });
+}
+
+export async function setTorrentUtpEnabled(
+  enabled: boolean,
+): Promise<TorrentEngineSnapshot> {
+  ensureTauriRuntime();
+  return invoke<TorrentEngineSnapshot>("set_torrent_utp_enabled", { enabled });
 }

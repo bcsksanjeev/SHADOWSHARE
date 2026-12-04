@@ -15,8 +15,7 @@ pub fn validate_magnet_uri(raw: &str) -> Result<(Magnet, TorrentMetadataPreview)
         return Err("Invalid magnet link: URI must begin with 'magnet:?'.".to_string());
     }
 
-    let magnet = Magnet::parse(trimmed)
-        .map_err(|err| format!("Invalid magnet URI: {err}"))?;
+    let magnet = Magnet::parse(trimmed).map_err(|err| format!("Invalid magnet URI: {err}"))?;
 
     let info_hash = if let Some(id20) = magnet.as_id20() {
         id20.as_string()
@@ -70,8 +69,8 @@ pub fn validate_torrent_bytes(bytes: &[u8]) -> Result<TorrentMetadataPreview, St
         return Err("Torrent file is empty.".to_string());
     }
 
-    let meta = torrent_from_bytes(bytes)
-        .map_err(|err| format!("Invalid .torrent metadata: {err}"))?;
+    let meta =
+        torrent_from_bytes(bytes).map_err(|err| format!("Invalid .torrent metadata: {err}"))?;
 
     let info_hash = meta.info_hash.as_string();
     let torrent_name = meta
@@ -122,6 +121,23 @@ pub fn validate_torrent_bytes(bytes: &[u8]) -> Result<TorrentMetadataPreview, St
         return Err("Torrent metadata contains no downloadable files.".to_string());
     }
 
+    let piece_length = meta.info.data.piece_length;
+    if piece_length == 0 {
+        return Err("Torrent metadata has invalid 0-byte piece length.".to_string());
+    }
+    if total_size_bytes > 0 {
+        let expected_pieces = total_size_bytes.div_ceil(piece_length as u64);
+        let actual_pieces_len = meta.info.data.pieces.as_ref().len() as u64;
+        if actual_pieces_len != expected_pieces * 20 {
+            return Err(format!(
+                "Invalid .torrent metadata: expected {} piece hash bytes for {} piece(s), found {}.",
+                expected_pieces * 20,
+                expected_pieces,
+                actual_pieces_len
+            ));
+        }
+    }
+
     let trackers: Vec<String> = meta
         .iter_announce()
         .filter_map(|u| std::str::from_utf8(u.as_ref()).ok())
@@ -145,10 +161,7 @@ pub fn validate_destination_folder(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("Destination folder path cannot be empty.".to_string());
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Destination folder cannot contain '..' traversal segments.".to_string());
     }
     if path.exists() && !path.is_dir() {
@@ -157,4 +170,169 @@ pub fn validate_destination_folder(path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(path)
         .map_err(|err| format!("Failed to prepare destination directory: {err}"))?;
     Ok(path.to_path_buf())
+}
+
+/// Validates a source file or directory for torrent creation and computes its total size & file count.
+pub fn validate_create_torrent_source(
+    path: &Path,
+) -> Result<(PathBuf, String, bool, usize, u64), String> {
+    if path.as_os_str().is_empty() {
+        return Err("Source file or folder path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Source path cannot contain '..' traversal segments.".to_string());
+    }
+    if !path.exists() {
+        return Err("Selected file or folder does not exist.".to_string());
+    }
+
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Unable to determine name of selected file or folder.".to_string())?;
+    let safe_name = sanitize_filename(raw_name)?;
+
+    if path.is_file() {
+        let meta = std::fs::metadata(path)
+            .map_err(|err| format!("Failed to read file metadata: {err}"))?;
+        if meta.len() == 0 {
+            return Err("Cannot create a torrent from an empty (0-byte) file.".to_string());
+        }
+        return Ok((path.to_path_buf(), safe_name, false, 1, meta.len()));
+    }
+
+    if path.is_dir() {
+        let mut file_count = 0usize;
+        let mut total_size = 0u64;
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|err| format!("Failed to read folder '{}': {err}", dir.display()))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|err| format!("Failed to inspect folder entry: {err}"))?;
+                let entry_path = entry.path();
+                let ftype = entry
+                    .file_type()
+                    .map_err(|err| format!("Failed to inspect entry type: {err}"))?;
+                if ftype.is_dir() {
+                    stack.push(entry_path);
+                } else if ftype.is_file() {
+                    let meta = entry
+                        .metadata()
+                        .map_err(|err| format!("Failed to read file size: {err}"))?;
+                    file_count += 1;
+                    total_size = total_size
+                        .checked_add(meta.len())
+                        .ok_or_else(|| "Folder total size overflows u64.".to_string())?;
+                }
+            }
+        }
+        if file_count == 0 {
+            return Err("Selected folder contains no files.".to_string());
+        }
+        if total_size == 0 {
+            return Err("Selected folder contains only empty (0-byte) files.".to_string());
+        }
+        return Ok((path.to_path_buf(), safe_name, true, file_count, total_size));
+    }
+
+    Err("Selected path is neither a regular file nor a folder.".to_string())
+}
+
+pub fn recommend_piece_length(total_size_bytes: u64) -> u32 {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if total_size_bytes < 16 * MB {
+        (16 * KB) as u32
+    } else if total_size_bytes < 64 * MB {
+        (64 * KB) as u32
+    } else if total_size_bytes < 256 * MB {
+        (256 * KB) as u32
+    } else if total_size_bytes < 512 * MB {
+        (512 * KB) as u32
+    } else if total_size_bytes < 1024 * MB {
+        MB as u32
+    } else {
+        (2 * MB) as u32
+    }
+}
+
+pub fn validate_piece_length(requested: Option<u32>, total_size_bytes: u64) -> Result<u32, String> {
+    let val = requested.unwrap_or_else(|| recommend_piece_length(total_size_bytes));
+    if !val.is_power_of_two() || !(16 * 1024..=16 * 1024 * 1024).contains(&val) {
+        return Err("Piece size must be a power of 2 between 16 KB and 16 MB.".to_string());
+    }
+    Ok(val)
+}
+
+pub fn validate_tracker_urls(raw_trackers: &[String]) -> Result<Vec<String>, String> {
+    let mut cleaned = Vec::new();
+    for raw in raw_trackers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "Invalid tracker URL '{trimmed}': contains whitespace or control characters."
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("http://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("https://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("udp://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("ws://") {
+            r
+        } else if let Some(r) = lower.strip_prefix("wss://") {
+            r
+        } else {
+            return Err(format!(
+                "Invalid tracker URL '{trimmed}': must use http://, https://, udp://, ws://, or wss://."
+            ));
+        };
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() {
+            return Err(format!("Invalid tracker URL '{trimmed}': missing host."));
+        }
+        let normalized = trimmed.to_string();
+        if !cleaned.contains(&normalized) {
+            cleaned.push(normalized);
+        }
+    }
+    Ok(cleaned)
+}
+
+pub fn validate_save_torrent_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Save file path cannot be empty.".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Save file path cannot contain '..' traversal segments.".to_string());
+    }
+    let mut final_path = path.to_path_buf();
+    let is_torrent_ext = final_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("torrent"))
+        .unwrap_or(false);
+    if !is_torrent_ext {
+        let file_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid save filename.".to_string())?;
+        final_path.set_file_name(format!("{file_name}.torrent"));
+    }
+    if let Some(parent) = final_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to prepare save directory: {err}"))?;
+        }
+    }
+    Ok(final_path)
 }

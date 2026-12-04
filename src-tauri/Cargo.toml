@@ -34,6 +34,7 @@ socket2 = { version = "0.5", features = ["all"] }
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 librqbit = "9.1"
+anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
@@ -49,3 +50,9 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+librqbit = { path = "patches/librqbit-9.1.0" }
+librqbit-dht = { path = "patches/librqbit-dht-9.1.0" }
+librqbit-peer-protocol = { path = "patches/librqbit-peer-protocol-9.1.0" }
+librqbit-tracker-comms = { path = "patches/librqbit-tracker-comms-9.1.0" }

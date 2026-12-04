@@ -19,6 +19,7 @@ interface SidebarProps {
   activeSection: NavSectionId;
   onSelectSection: (section: NavSectionId) => void;
   nodeStatus: NetworkNodeStatus | null;
+  unreadMessagesCount?: number;
 }
 
 const SECTION_ICONS: Record<NavSectionId, ReactNode> = {
@@ -36,6 +37,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   nodeStatus,
+  unreadMessagesCount = 0,
 }: SidebarProps) {
   const overallStatus = translateOverallNetworkStatus(nodeStatus);
   const settingsActive =
@@ -66,7 +68,10 @@ export function Sidebar({
               <span className="nav-icon" aria-hidden="true">
                 {SECTION_ICONS[item.id]}
               </span>
-              <span>{item.label}</span>
+              <span style={{ flex: 1, textAlign: "left" }}>{item.label}</span>
+              {item.id === "messages" && unreadMessagesCount > 0 ? (
+                <span className="dm-pill-count">{unreadMessagesCount}</span>
+              ) : null}
             </button>
           );
         })}

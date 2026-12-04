@@ -298,7 +298,10 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|r| r.transfer_id == "tx-old"));
         assert!(remaining.iter().any(|r| r.transfer_id == "tx-active"));
-        assert!(saved_file.exists(), "Downloaded file on disk must NEVER be deleted");
+        assert!(
+            saved_file.exists(),
+            "Downloaded file on disk must NEVER be deleted"
+        );
 
         // Clear all terminal history -> removes tx-old, still preserves tx-active
         let removed_all = store.clear_terminal_records(None).unwrap();
@@ -306,7 +309,10 @@ mod tests {
         let after_all = store.list_records(20).unwrap();
         assert_eq!(after_all.len(), 1);
         assert_eq!(after_all[0].transfer_id, "tx-active");
-        assert!(saved_file.exists(), "Downloaded file on disk must NEVER be deleted");
+        assert!(
+            saved_file.exists(),
+            "Downloaded file on disk must NEVER be deleted"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

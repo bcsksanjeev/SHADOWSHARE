@@ -1,10 +1,15 @@
 mod commands;
 mod identity;
+mod messaging;
 mod network;
 mod torrent;
 mod transfer;
 
 use commands::identity::{create_local_identity, get_local_identity};
+use commands::messaging::{
+    accept_contact_request, add_contact_request, get_messaging_state, mark_conversation_read,
+    reject_contact_request, remove_contact, send_direct_message,
+};
 use commands::network::{
     accept_connection_request, configure_bootstrap_peers, connect_to_peer,
     disable_internet_connectivity, disconnect_from_peer, enable_internet_connectivity,
@@ -15,9 +20,13 @@ use commands::network::{
 };
 use commands::system::get_app_runtime_info;
 use commands::torrent::{
-    get_torrents_state, inspect_magnet_link, inspect_torrent_file, pause_torrent,
-    remove_torrent, resume_torrent, set_torrent_seeding_enabled, start_magnet_download,
-    start_torrent_file_download,
+    add_manual_torrent_peer, check_torrent_connectivity, create_torrent_package, get_torrent_peers,
+    get_torrents_state, inspect_create_torrent_source, inspect_magnet_link, inspect_torrent_file,
+    pause_all_torrent_seeding, pause_torrent, refresh_torrent_peers, remove_torrent,
+    resume_all_torrent_seeding, resume_torrent, save_created_torrent_file,
+    set_torrent_seeding_enabled, set_torrent_upload_limit, set_torrent_utp_enabled,
+    start_magnet_download, start_seeding_created_torrent, start_seeding_torrent,
+    start_torrent_file_download, stop_seeding_torrent,
 };
 use commands::transfer::{
     accept_file_transfer, cancel_file_transfer, clear_transfer_history, get_transfers_state,
@@ -45,11 +54,13 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("ShadowShareData"));
             let db_path = app_data_dir.join("shadowshare_transfers.db");
+            let messages_db_path = app_data_dir.join("shadowshare_messages.db");
             let torrent_download_dir = download_dir.join("Torrents");
             let torrent_persist_dir = app_data_dir.join("torrent_session");
 
             let manager = app.state::<NetworkManager>();
             tauri::async_runtime::block_on(manager.configure_storage(download_dir, db_path));
+            tauri::async_runtime::block_on(manager.configure_messaging_storage(messages_db_path));
 
             let torrent_manager = app.state::<TorrentManager>();
             let has_persisted_session = torrent_persist_dir.exists()
@@ -105,7 +116,34 @@ pub fn run() {
             resume_torrent,
             remove_torrent,
             set_torrent_seeding_enabled,
+            start_seeding_torrent,
+            stop_seeding_torrent,
+            inspect_create_torrent_source,
+            create_torrent_package,
+            save_created_torrent_file,
+            start_seeding_created_torrent,
+            refresh_torrent_peers,
+            get_torrent_peers,
+            add_manual_torrent_peer,
+            set_torrent_upload_limit,
+            set_torrent_utp_enabled,
+            pause_all_torrent_seeding,
+            resume_all_torrent_seeding,
+            check_torrent_connectivity,
+            get_messaging_state,
+            add_contact_request,
+            accept_contact_request,
+            reject_contact_request,
+            remove_contact,
+            send_direct_message,
+            mark_conversation_read,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let tm = app_handle.state::<TorrentManager>();
+                tauri::async_runtime::block_on(tm.shutdown());
+            }
+        });
 }

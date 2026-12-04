@@ -1,0 +1,134 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContactStatus {
+    PendingOutgoing,
+    PendingIncoming,
+    Accepted,
+    Rejected,
+}
+
+impl ContactStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingOutgoing => "PendingOutgoing",
+            Self::PendingIncoming => "PendingIncoming",
+            Self::Accepted => "Accepted",
+            Self::Rejected => "Rejected",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "PendingOutgoing" => Self::PendingOutgoing,
+            "PendingIncoming" => Self::PendingIncoming,
+            "Accepted" => Self::Accepted,
+            "Rejected" => Self::Rejected,
+            _ => Self::Rejected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageDirection {
+    Outbound,
+    Inbound,
+}
+
+impl MessageDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Outbound => "Outbound",
+            Self::Inbound => "Inbound",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "Outbound" => Self::Outbound,
+            _ => Self::Inbound,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageDeliveryStatus {
+    Sending,
+    Delivered,
+    Failed,
+}
+
+impl MessageDeliveryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sending => "Sending",
+            Self::Delivered => "Delivered",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "Sending" => Self::Sending,
+            "Delivered" => Self::Delivered,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContactRecord {
+    pub peer_id: String,
+    pub display_name: Option<String>,
+    pub request_id: Option<String>,
+    pub status: ContactStatus,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub last_message_at_ms: Option<u64>,
+    pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactSummary {
+    pub peer_id: String,
+    pub display_name: Option<String>,
+    pub request_id: Option<String>,
+    pub status: ContactStatus,
+    pub is_online: bool,
+    pub peer_identity_verified: bool,
+    pub transport_security: String,
+    pub unread_count: u32,
+    pub last_message_preview: Option<String>,
+    pub last_message_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectMessageRecord {
+    pub message_id: String,
+    pub peer_id: String,
+    pub direction: MessageDirection,
+    pub body: String,
+    pub sent_at_ms: u64,
+    pub seq: u64,
+    pub delivery_status: MessageDeliveryStatus,
+    pub error_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagingSnapshot {
+    pub local_peer_id: Option<String>,
+    pub node_running: bool,
+    pub contacts: Vec<ContactSummary>,
+    pub messages_by_peer: BTreeMap<String, Vec<DirectMessageRecord>>,
+    pub total_unread_count: u32,
+    pub storage_status: String,
+    pub security_guarantee: String,
+}

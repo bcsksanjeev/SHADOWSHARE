@@ -27,6 +27,11 @@ use tokio::task::JoinHandle;
 
 use crate::identity::manager::IdentityService;
 use crate::identity::storage::SecretStore;
+use crate::messaging::{
+    registry::MessagingRegistry,
+    state::MessagingSnapshot,
+    store::MessageStore,
+};
 use crate::transfer::{
     protocol::{read_stream_header, receive_file_from_stream, send_file_over_stream},
     security::{infer_file_type_label, resolve_safe_destination, sanitize_filename},
@@ -39,8 +44,8 @@ use crate::transfer::{
 };
 
 use super::behaviour::{
-    ApprovalRequest, ApprovalResponse, MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, PeerControlAck,
-    PeerControlMessage, ShadowBehaviour, ShadowBehaviourEvent,
+    ApprovalRequest, ApprovalResponse, DirectMessageAck, DirectMessageWire, MDNS_QUERY_INTERVAL,
+    MDNS_RECORD_TTL, PeerControlAck, PeerControlMessage, ShadowBehaviour, ShadowBehaviourEvent,
 };
 use super::error::NetworkError;
 use super::events::{
@@ -138,6 +143,11 @@ enum SwarmCommand {
     SendPeerControl {
         peer_id: PeerId,
         message: PeerControlMessage,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SendDirectMessage {
+        peer_id: PeerId,
+        message: DirectMessageWire,
         reply: oneshot::Sender<Result<(), String>>,
     },
     #[cfg(test)]
@@ -305,6 +315,7 @@ struct NetworkInner {
     local_peer_id: Option<String>,
     telemetry: Arc<StdMutex<RuntimeTelemetry>>,
     transfers: Arc<StdMutex<TransferRegistry>>,
+    messaging: Arc<StdMutex<MessagingRegistry>>,
     started_at: Option<Instant>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     command_tx: Option<mpsc::Sender<SwarmCommand>>,
@@ -346,6 +357,7 @@ impl Default for NetworkInner {
             local_peer_id: None,
             telemetry,
             transfers: Arc::new(StdMutex::new(TransferRegistry::default())),
+            messaging: Arc::new(StdMutex::new(MessagingRegistry::default())),
             started_at: None,
             shutdown_tx: None,
             command_tx: None,
@@ -488,6 +500,23 @@ impl NetworkManager {
                 }
                 Err(err) => {
                     tr.history_status = format!("SQLite unavailable: {err}");
+                }
+            }
+        }
+    }
+
+    /// Configures SQLite persistence for private direct messages and contacts.
+    pub async fn configure_messaging_storage(&self, db_path: PathBuf) {
+        let guard = self.inner.lock().await;
+        if let Ok(mut reg) = guard.messaging.lock() {
+            match MessageStore::open(&db_path) {
+                Ok(store) => {
+                    if let Err(err) = reg.configure_store(Arc::new(store)) {
+                        reg.storage_status = format!("SQLite initialization failed: {err}");
+                    }
+                }
+                Err(err) => {
+                    reg.storage_status = format!("SQLite unavailable: {err}");
                 }
             }
         }
@@ -800,6 +829,7 @@ impl NetworkManager {
         }
         let task_telemetry = Arc::clone(&telemetry);
         let task_transfers = Arc::clone(&guard.transfers);
+        let task_messaging = Arc::clone(&guard.messaging);
         let task_peer_id = local_peer_id.clone();
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -814,6 +844,7 @@ impl NetworkManager {
                 task_peer_id,
                 task_telemetry,
                 task_transfers,
+                task_messaging,
                 approval_timeout,
                 mdns_ttl,
                 mdns_query_interval,
@@ -2052,6 +2083,387 @@ impl NetworkManager {
         }
     }
 
+    pub async fn messaging_snapshot(&self) -> MessagingSnapshot {
+        let status = self.status().await;
+        let guard = self.inner.lock().await;
+        let online_peers: HashSet<String> = guard
+            .telemetry
+            .lock()
+            .map(|t| t.active_connections.keys().cloned().collect())
+            .unwrap_or_default();
+        let node_running = status.state == NodeLifecycleState::Running;
+        if let Ok(reg) = guard.messaging.lock() {
+            reg.snapshot(status.local_peer_id, node_running, &online_peers)
+        } else {
+            MessagingRegistry::default().snapshot(status.local_peer_id, node_running, &online_peers)
+        }
+    }
+
+    pub async fn send_contact_request(
+        &self,
+        peer_id_str: &str,
+        display_name: Option<String>,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+
+        let (command_tx, request_id, had_prior_history, messaging_arc, now_ms) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            if guard.local_peer_id.as_deref() == Some(target_peer_str.as_str()) {
+                return Err("Cannot add your own local identity as a contact.".to_string());
+            }
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+
+            let is_connected = guard
+                .telemetry
+                .lock()
+                .map(|t| t.active_connections.contains_key(&target_peer_str))
+                .unwrap_or(false);
+            if !is_connected {
+                return Err(
+                    "Peer is offline or not directly connected. Connect directly with this peer first to deliver a contact request."
+                        .to_string(),
+                );
+            }
+
+            let now_ms = current_epoch_ms();
+            let mut reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            let had_prior = reg.contacts.contains_key(&target_peer_str)
+                || reg.messages_by_peer.contains_key(&target_peer_str);
+            let request_id =
+                reg.prepare_outgoing_contact_request(&target_peer_str, display_name, now_ms)?;
+            (command_tx, request_id, had_prior, Arc::clone(&guard.messaging), now_ms)
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(SwarmCommand::SendDirectMessage {
+                peer_id: target_peer,
+                message: DirectMessageWire::ContactRequest {
+                    request_id,
+                    alias: None,
+                    sent_at_ms: now_ms,
+                },
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            if !had_prior_history {
+                if let Ok(mut reg) = messaging_arc.lock() {
+                    reg.remove_contact(&target_peer_str, false);
+                }
+            }
+            return Err(NetworkError::NodeNotRunning.to_string());
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(self.messaging_snapshot().await),
+            Ok(Ok(Err(err))) => {
+                if !had_prior_history {
+                    if let Ok(mut reg) = messaging_arc.lock() {
+                        reg.remove_contact(&target_peer_str, false);
+                    }
+                }
+                Err(err)
+            }
+            _ => {
+                if !had_prior_history {
+                    if let Ok(mut reg) = messaging_arc.lock() {
+                        reg.remove_contact(&target_peer_str, false);
+                    }
+                }
+                Err("Timed out waiting for peer to acknowledge contact request.".to_string())
+            }
+        }
+    }
+
+    pub async fn accept_contact_request(
+        &self,
+        peer_id_str: &str,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+
+        let (command_tx, request_id, messaging_arc) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+            let is_connected = guard
+                .telemetry
+                .lock()
+                .map(|t| t.active_connections.contains_key(&target_peer_str))
+                .unwrap_or(false);
+            if !is_connected {
+                return Err(
+                    "Peer is currently offline. Reconnect directly to confirm contact acceptance."
+                        .to_string(),
+                );
+            }
+            let reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            let (_, req_id) = reg.prepare_accept_incoming(&target_peer_str)?;
+            (command_tx, req_id, Arc::clone(&guard.messaging))
+        };
+
+        let now_ms = current_epoch_ms();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(SwarmCommand::SendDirectMessage {
+                peer_id: target_peer,
+                message: DirectMessageWire::ContactResponse {
+                    request_id,
+                    accepted: true,
+                    reason: None,
+                    sent_at_ms: now_ms,
+                },
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err(NetworkError::NodeNotRunning.to_string());
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            Ok(Ok(Ok(()))) => {
+                if let Ok(mut reg) = messaging_arc.lock() {
+                    reg.complete_accept_incoming(&target_peer_str, current_epoch_ms())?;
+                }
+                Ok(self.messaging_snapshot().await)
+            }
+            Ok(Ok(Err(err))) => Err(err),
+            _ => Err("Timed out waiting for peer to acknowledge contact acceptance.".to_string()),
+        }
+    }
+
+    pub async fn reject_contact_request(
+        &self,
+        peer_id_str: &str,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+
+        let (command_tx_opt, is_connected, request_id_opt) = {
+            let guard = self.inner.lock().await;
+            let now_ms = current_epoch_ms();
+            let mut reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            let req_id_opt = reg.reject_incoming_or_cancel(&target_peer_str, now_ms)?;
+            let is_connected = guard.state == NodeLifecycleState::Running
+                && guard
+                    .telemetry
+                    .lock()
+                    .map(|t| t.active_connections.contains_key(&target_peer_str))
+                    .unwrap_or(false);
+            (guard.command_tx.clone(), is_connected, req_id_opt)
+        };
+
+        if is_connected {
+            if let Some(cmd_tx) = command_tx_opt {
+                if let Some(request_id) = request_id_opt {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if cmd_tx
+                        .send(SwarmCommand::SendDirectMessage {
+                            peer_id: target_peer,
+                            message: DirectMessageWire::ContactResponse {
+                                request_id,
+                                accepted: false,
+                                reason: Some("Contact request declined.".to_string()),
+                                sent_at_ms: current_epoch_ms(),
+                            },
+                            reply: reply_tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+                    }
+                }
+            }
+        }
+
+        Ok(self.messaging_snapshot().await)
+    }
+
+    pub async fn remove_contact(
+        &self,
+        peer_id_str: &str,
+        delete_messages: bool,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+
+        let (command_tx_opt, is_connected) = {
+            let guard = self.inner.lock().await;
+            let mut reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            let _ = reg.remove_contact(&target_peer_str, delete_messages);
+            let is_connected = guard.state == NodeLifecycleState::Running
+                && guard
+                    .telemetry
+                    .lock()
+                    .map(|t| t.active_connections.contains_key(&target_peer_str))
+                    .unwrap_or(false);
+            (guard.command_tx.clone(), is_connected)
+        };
+
+        if is_connected {
+            if let Some(cmd_tx) = command_tx_opt {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if cmd_tx
+                    .send(SwarmCommand::SendDirectMessage {
+                        peer_id: target_peer,
+                        message: DirectMessageWire::ContactRemoved {
+                            sent_at_ms: current_epoch_ms(),
+                        },
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+                }
+            }
+        }
+
+        Ok(self.messaging_snapshot().await)
+    }
+
+    pub async fn send_direct_message(
+        &self,
+        peer_id_str: &str,
+        body: String,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+
+        let (command_tx, record, messaging_arc) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+            let is_connected = guard
+                .telemetry
+                .lock()
+                .map(|t| t.active_connections.contains_key(&target_peer_str))
+                .unwrap_or(false);
+            if !is_connected {
+                return Err(
+                    "Contact is offline. Real-time direct messages require an active direct P2P connection."
+                        .to_string(),
+                );
+            }
+            let local_prefix = guard
+                .local_peer_id
+                .clone()
+                .unwrap_or_else(|| "local".to_string());
+            let now_ms = current_epoch_ms();
+            let mut reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            let record =
+                reg.prepare_outbound_message(&target_peer_str, &body, now_ms, &local_prefix)?;
+            (command_tx, record, Arc::clone(&guard.messaging))
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if command_tx
+            .send(SwarmCommand::SendDirectMessage {
+                peer_id: target_peer,
+                message: DirectMessageWire::TextMessage {
+                    message_id: record.message_id.clone(),
+                    body: record.body,
+                    sent_at_ms: record.sent_at_ms,
+                },
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            if let Ok(mut reg) = messaging_arc.lock() {
+                reg.mark_outbound_failed(
+                    &target_peer_str,
+                    &record.message_id,
+                    "Local node stopped before message dispatch.".to_string(),
+                );
+            }
+            return Err(NetworkError::NodeNotRunning.to_string());
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            Ok(Ok(Ok(()))) => {
+                if let Ok(mut reg) = messaging_arc.lock() {
+                    reg.mark_outbound_delivered(&target_peer_str, &record.message_id);
+                }
+                Ok(self.messaging_snapshot().await)
+            }
+            Ok(Ok(Err(err))) => {
+                if let Ok(mut reg) = messaging_arc.lock() {
+                    reg.mark_outbound_failed(&target_peer_str, &record.message_id, err.clone());
+                }
+                Err(err)
+            }
+            _ => {
+                let err = "Timed out waiting for direct peer delivery acknowledgement.".to_string();
+                if let Ok(mut reg) = messaging_arc.lock() {
+                    reg.mark_outbound_failed(&target_peer_str, &record.message_id, err.clone());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn mark_conversation_read(
+        &self,
+        peer_id_str: &str,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let _ = PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        {
+            let guard = self.inner.lock().await;
+            if let Ok(mut reg) = guard.messaging.lock() {
+                reg.mark_conversation_read(trimmed);
+            }
+        }
+        Ok(self.messaging_snapshot().await)
+    }
+
     #[cfg(test)]
     pub(crate) async fn inject_discovered_peer_for_test(&self, peer_id: PeerId, addr: Multiaddr) {
         let guard = self.inner.lock().await;
@@ -2476,6 +2888,7 @@ async fn run_swarm_loop(
     local_peer_id: String,
     telemetry: Arc<StdMutex<RuntimeTelemetry>>,
     transfers: Arc<StdMutex<TransferRegistry>>,
+    messaging: Arc<StdMutex<MessagingRegistry>>,
     approval_timeout: Duration,
     mdns_ttl: Duration,
     _mdns_query_interval: Duration,
@@ -2497,6 +2910,10 @@ async fn run_swarm_loop(
         HashMap::new();
     let mut pending_inbound_approvals: HashMap<String, PendingInboundChannel> = HashMap::new();
     let mut pending_control_replies: HashMap<
+        OutboundRequestId,
+        oneshot::Sender<Result<(), String>>,
+    > = HashMap::new();
+    let mut pending_dm_replies: HashMap<
         OutboundRequestId,
         oneshot::Sender<Result<(), String>>,
     > = HashMap::new();
@@ -2559,6 +2976,9 @@ async fn run_swarm_loop(
                     let _ = pending.reply.send(Err("Node stopped during approval.".to_string()));
                 }
                 for (_, tx) in pending_control_replies.drain() {
+                    let _ = tx.send(Err("Node stopped.".to_string()));
+                }
+                for (_, tx) in pending_dm_replies.drain() {
                     let _ = tx.send(Err("Node stopped.".to_string()));
                 }
                 for (_, (_, _, tx, _)) in pending_kad_lookups.drain() {
@@ -3436,6 +3856,22 @@ async fn run_swarm_loop(
                             .peer_control
                             .send_request(&peer_id, message);
                         pending_control_replies.insert(req_id, reply);
+                    }
+                    SwarmCommand::SendDirectMessage { peer_id, message, reply } => {
+                        if peer_has_open_signaling(&peer_id, &relayed_connections, &raw_peer_connections)
+                            || find_open_direct_connection(&peer_id, &relayed_connections, &raw_peer_connections).is_none()
+                        {
+                            let _ = reply.send(Err(
+                                "Direct messages require an active direct P2P TCP connection and are blocked on signaling circuits."
+                                    .to_string(),
+                            ));
+                            continue;
+                        }
+                        let req_id = swarm
+                            .behaviour_mut()
+                            .direct_messaging
+                            .send_request(&peer_id, message);
+                        pending_dm_replies.insert(req_id, reply);
                     }
                     #[cfg(test)]
                     SwarmCommand::InjectPunchCandidateForTest { reply } => {
@@ -4722,6 +5158,163 @@ async fn run_swarm_loop(
                             let _ = tx.send(Err(format!("Peer control message failed: {error}")));
                         }
                     }
+                    SwarmEvent::Behaviour(ShadowBehaviourEvent::DirectMessaging(
+                        request_response::Event::Message {
+                            peer,
+                            connection_id,
+                            message,
+                        },
+                    )) => {
+                        if relayed_connections.contains(&connection_id) {
+                            let peer_str = peer.to_string();
+                            let conn_str = connection_id.to_string();
+                            if let request_response::Message::Request { channel, .. } = message {
+                                let _ = swarm.behaviour_mut().direct_messaging.send_response(
+                                    channel,
+                                    DirectMessageAck::Rejected {
+                                        reason: "Security violation: direct messaging is forbidden over signaling circuits."
+                                            .to_string(),
+                                    },
+                                );
+                            }
+                            locally_closed_connections.insert(connection_id);
+                            let _ = swarm.close_connection(connection_id);
+                            if let Ok(mut t) = telemetry.lock() {
+                                t.push_lifecycle_log(ConnectionLifecycleLog {
+                                    timestamp_ms: current_epoch_ms(),
+                                    local_peer_id: local_peer_id.clone(),
+                                    remote_peer_id: Some(peer_str),
+                                    connection_id: Some(conn_str),
+                                    remote_address: None,
+                                    discovery_generation: None,
+                                    event_type: "BlockedDirectMessageOnSignalingCircuit".to_string(),
+                                    connection_state: "Blocked".to_string(),
+                                    request_id: None,
+                                    approval_deadline_ms: None,
+                                    reason: Some(
+                                        "Rejected direct messaging protocol message arriving over ephemeral DCUtR signaling circuit"
+                                            .to_string(),
+                                    ),
+                                    initiator: Some("remote".to_string()),
+                                });
+                            }
+                            continue;
+                        }
+                        match message {
+                            request_response::Message::Request {
+                                request,
+                                channel,
+                                request_id: _,
+                            } => {
+                                let peer_str = peer.to_string();
+                                let is_approved = telemetry
+                                    .lock()
+                                    .map(|t| t.active_connections.contains_key(&peer_str))
+                                    .unwrap_or(false);
+                                if !is_approved {
+                                    let _ = swarm.behaviour_mut().direct_messaging.send_response(
+                                        channel,
+                                        DirectMessageAck::Rejected {
+                                            reason: "Unauthorized: peer connection is not approved locally."
+                                                .to_string(),
+                                        },
+                                    );
+                                    continue;
+                                }
+
+                                let now_ms = current_epoch_ms();
+                                let ack = match request {
+                                    DirectMessageWire::ContactRequest {
+                                        request_id,
+                                        alias,
+                                        sent_at_ms: _,
+                                    } => messaging
+                                        .lock()
+                                        .map(|mut reg| {
+                                            reg.receive_contact_request(
+                                                &peer_str,
+                                                &request_id,
+                                                alias,
+                                                now_ms,
+                                            )
+                                        })
+                                        .unwrap_or_else(|_| DirectMessageAck::Rejected {
+                                            reason: "Messaging state unavailable.".to_string(),
+                                        }),
+                                    DirectMessageWire::ContactResponse {
+                                        request_id,
+                                        accepted,
+                                        reason: _,
+                                        sent_at_ms: _,
+                                    } => messaging
+                                        .lock()
+                                        .map(|mut reg| {
+                                            reg.receive_contact_response(
+                                                &peer_str,
+                                                &request_id,
+                                                accepted,
+                                                now_ms,
+                                            )
+                                        })
+                                        .unwrap_or_else(|_| DirectMessageAck::Rejected {
+                                            reason: "Messaging state unavailable.".to_string(),
+                                        }),
+                                    DirectMessageWire::ContactRemoved { sent_at_ms: _ } => {
+                                        if let Ok(mut reg) = messaging.lock() {
+                                            reg.receive_contact_removed(&peer_str);
+                                        }
+                                        DirectMessageAck::Accepted { message_id: None }
+                                    }
+                                    DirectMessageWire::TextMessage {
+                                        message_id,
+                                        body,
+                                        sent_at_ms,
+                                    } => messaging
+                                        .lock()
+                                        .map(|mut reg| {
+                                            reg.receive_text_message(
+                                                &peer_str,
+                                                &message_id,
+                                                &body,
+                                                sent_at_ms,
+                                                now_ms,
+                                            )
+                                        })
+                                        .unwrap_or_else(|_| DirectMessageAck::Rejected {
+                                            reason: "Messaging state unavailable.".to_string(),
+                                        }),
+                                };
+                                let _ = swarm
+                                    .behaviour_mut()
+                                    .direct_messaging
+                                    .send_response(channel, ack);
+                            }
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            } => {
+                                if let Some(tx) = pending_dm_replies.remove(&request_id) {
+                                    match response {
+                                        DirectMessageAck::Accepted { .. } => {
+                                            let _ = tx.send(Ok(()));
+                                        }
+                                        DirectMessageAck::Rejected { reason } => {
+                                            let _ = tx.send(Err(reason));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SwarmEvent::Behaviour(ShadowBehaviourEvent::DirectMessaging(
+                        request_response::Event::OutboundFailure {
+                            request_id, error, ..
+                        },
+                    )) => {
+                        if let Some(tx) = pending_dm_replies.remove(&request_id) {
+                            let _ = tx.send(Err(format!("Direct messaging failed: {error}")));
+                        }
+                    }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::FileStream(fs_event)) => match fs_event {
                         FileStreamEvent::OutboundStream {
                             peer_id,
@@ -5449,6 +6042,7 @@ async fn run_swarm_loop(
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Ping(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(_))
+                    | SwarmEvent::Behaviour(ShadowBehaviourEvent::DirectMessaging(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Keepalive(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Kad(_))
                     | _ => {}
@@ -7232,5 +7826,323 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn stage07a_contact_request_direct_messaging_rejection_restart_and_reconnect() {
+        use crate::messaging::state::{
+            ContactStatus, MessageDeliveryStatus, MessageDirection,
+        };
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "shadowshare_stage07a_{}",
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let db_a = test_dir.join("messages_a.db");
+        let db_b = test_dir.join("messages_b.db");
+
+        // 1. Two independent SHADOWSHARE Ed25519 identities
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+        assert_ne!(peer_a_str, peer_b_str);
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+        node_a.configure_messaging_storage(db_a.clone()).await;
+        node_b.configure_messaging_storage(db_b.clone()).await;
+
+        let _status_a = node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+
+        // Establish Noise-encrypted + connection-approved direct P2P channel
+        connect_and_approve_pair(&node_a, &node_b, &peer_b_str, &status_b).await;
+
+        // 4a. Unauthorized sender rejection BEFORE contact acceptance (even when Swarm connected!)
+        {
+            let target_peer = PeerId::from_str(&peer_b_str).unwrap();
+            let guard = node_a.inner.lock().await;
+            let cmd_tx = guard.command_tx.clone().unwrap();
+            drop(guard);
+
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(SwarmCommand::SendDirectMessage {
+                    peer_id: target_peer,
+                    message: DirectMessageWire::TextMessage {
+                        message_id: "unauth-dm-before-contact".to_string(),
+                        body: "unauthorized text".to_string(),
+                        sent_at_ms: current_epoch_ms(),
+                    },
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            let res = rx.await.unwrap();
+            assert!(
+                res.is_err(),
+                "Direct text message from non-accepted peer must be rejected"
+            );
+            assert!(
+                res.unwrap_err().contains("Unauthorized"),
+                "Rejection must explicitly state unauthorized sender"
+            );
+        }
+        assert!(
+            node_b
+                .messaging_snapshot()
+                .await
+                .messages_by_peer
+                .get(&peer_a_str)
+                .is_none_or(|m| m.is_empty()),
+            "Rejected unauthorized message must never be stored"
+        );
+
+        // 2. Contact request and explicit acceptance flow (never auto-trust)
+        let snap_a_req = node_a
+            .send_contact_request(&peer_b_str, Some("Peer B".to_string()))
+            .await
+            .expect("contact request should deliver");
+        assert!(
+            snap_a_req
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str && c.status == ContactStatus::PendingOutgoing)
+        );
+
+        let snap_b_req = node_b.messaging_snapshot().await;
+        let pending_b = snap_b_req
+            .contacts
+            .iter()
+            .find(|c| c.peer_id == peer_a_str)
+            .expect("B must have incoming contact request from A");
+        assert_eq!(
+            pending_b.status,
+            ContactStatus::PendingIncoming,
+            "Node B must never auto-trust incoming contact request"
+        );
+
+        // Reject-attempt sanity test using C not needed since we also verify acceptance and post-removal below:
+        let snap_b_acc = node_b
+            .accept_contact_request(&peer_a_str)
+            .await
+            .expect("B accepts A");
+        assert!(
+            snap_b_acc
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_a_str && c.status == ContactStatus::Accepted && c.is_online)
+        );
+        let snap_a_acc = node_a.messaging_snapshot().await;
+        assert!(
+            snap_a_acc
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str && c.status == ContactStatus::Accepted && c.is_online)
+        );
+
+        // 3. Direct bidirectional Noise-encrypted message delivery & unread tracking
+        let snap_a_sent = node_a
+            .send_direct_message(&peer_b_str, "Hello from A over Noise".to_string())
+            .await
+            .expect("A->B DM delivered");
+        let msgs_a_ab = &snap_a_sent.messages_by_peer[&peer_b_str];
+        assert_eq!(msgs_a_ab.len(), 1);
+        assert_eq!(msgs_a_ab[0].direction, MessageDirection::Outbound);
+        assert_eq!(msgs_a_ab[0].delivery_status, MessageDeliveryStatus::Delivered);
+
+        let snap_b_recv = node_b.messaging_snapshot().await;
+        assert_eq!(snap_b_recv.total_unread_count, 1);
+        let msgs_b_ab = &snap_b_recv.messages_by_peer[&peer_a_str];
+        assert_eq!(msgs_b_ab.len(), 1);
+        assert_eq!(msgs_b_ab[0].direction, MessageDirection::Inbound);
+        assert_eq!(msgs_b_ab[0].body, "Hello from A over Noise");
+
+        let snap_b_read = node_b.mark_conversation_read(&peer_a_str).await.unwrap();
+        assert_eq!(snap_b_read.total_unread_count, 0);
+
+        // Reply B -> A
+        node_b
+            .send_direct_message(&peer_a_str, "Reply from B".to_string())
+            .await
+            .expect("B->A DM delivered");
+        let snap_a_reply = node_a.messaging_snapshot().await;
+        assert_eq!(snap_a_reply.messages_by_peer[&peer_b_str].len(), 2);
+        assert_eq!(snap_a_reply.total_unread_count, 1);
+
+        // 6. Disconnection and reconnection behavior
+        node_a.disconnect_from_peer(&peer_b_str).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let snap_a_offline = node_a.messaging_snapshot().await;
+        assert!(
+            snap_a_offline
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str && !c.is_online),
+            "Honest offline state after disconnect"
+        );
+        let offline_send = node_a
+            .send_direct_message(&peer_b_str, "Must fail while offline".to_string())
+            .await;
+        assert!(
+            offline_send.is_err(),
+            "Sending while offline must fail cleanly rather than faking delivery"
+        );
+
+        // Reconnect A <-> B and deliver a fresh message
+        let status_b_now = node_b.status().await;
+        connect_and_approve_pair(&node_a, &node_b, &peer_b_str, &status_b_now).await;
+        node_a
+            .send_direct_message(&peer_b_str, "Delivered after reconnect".to_string())
+            .await
+            .expect("A->B after reconnect should deliver");
+
+        // 5. Persistence across full manager & node restart
+        node_a.stop().await;
+        node_b.stop().await;
+
+        let restarted_a = NetworkManager::new();
+        let restarted_b = NetworkManager::new();
+        restarted_a.configure_messaging_storage(db_a.clone()).await;
+        restarted_b.configure_messaging_storage(db_b.clone()).await;
+
+        let snap_a_restarted = restarted_a.messaging_snapshot().await;
+        assert!(
+            snap_a_restarted
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str && c.status == ContactStatus::Accepted && !c.is_online)
+        );
+        let persisted_bodies_a: Vec<&str> = snap_a_restarted.messages_by_peer[&peer_b_str]
+            .iter()
+            .map(|m| m.body.as_str())
+            .collect();
+        assert_eq!(
+            persisted_bodies_a,
+            vec![
+                "Hello from A over Noise",
+                "Reply from B",
+                "Delivered after reconnect"
+            ]
+        );
+
+        // Restart nodes cleanly and verify removing contact revokes trust & rejects new messages
+        restarted_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let sb2 = restarted_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        connect_and_approve_pair(&restarted_a, &restarted_b, &peer_b_str, &sb2).await;
+
+        // 4b. Contact removal + unauthorized rejection after removal
+        restarted_b
+            .remove_contact(&peer_a_str, true)
+            .await
+            .expect("remove contact");
+        assert!(
+            !restarted_b
+                .messaging_snapshot()
+                .await
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_a_str)
+        );
+
+        let snap_a_after_removal = restarted_a.messaging_snapshot().await;
+        assert!(
+            !snap_a_after_removal
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str),
+            "ContactRemoved notice from B should revoke trust cleanly on A"
+        );
+
+        // Even if A crafts a raw TextMessage over live Swarm link, B rejects as Unauthorized
+        {
+            let target_peer = PeerId::from_str(&peer_b_str).unwrap();
+            let guard = restarted_a.inner.lock().await;
+            let cmd_tx = guard.command_tx.clone().unwrap();
+            drop(guard);
+
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(SwarmCommand::SendDirectMessage {
+                    peer_id: target_peer,
+                    message: DirectMessageWire::TextMessage {
+                        message_id: "post-remove-raw-attempt".to_string(),
+                        body: "should be rejected".to_string(),
+                        sent_at_ms: current_epoch_ms(),
+                    },
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            let post_rem = rx.await.unwrap();
+            assert!(post_rem.is_err());
+            assert!(post_rem.unwrap_err().contains("Unauthorized"));
+        }
+
+        restarted_a.stop().await;
+        restarted_b.stop().await;
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn stage07a_rejected_contact_request_never_accepts_messages() {
+        use crate::messaging::state::ContactStatus;
+
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+
+        let node_a = NetworkManager::new();
+        let node_b = NetworkManager::new();
+        node_a
+            .start_with_identity(&id_a, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+        let status_b = node_b
+            .start_with_identity(&id_b, DEFAULT_LOOPBACK_LISTEN_ADDR)
+            .await
+            .unwrap();
+
+        connect_and_approve_pair(&node_a, &node_b, &peer_b_str, &status_b).await;
+
+        node_a.send_contact_request(&peer_b_str, None).await.unwrap();
+        let snap_b_rejected = node_b.reject_contact_request(&peer_a_str).await.unwrap();
+        assert!(
+            snap_b_rejected
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_a_str && c.status == ContactStatus::Rejected)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Node A must also transition to Rejected and cannot send DM to Node B
+        let snap_a_after = node_a.messaging_snapshot().await;
+        assert!(
+            snap_a_after
+                .contacts
+                .iter()
+                .any(|c| c.peer_id == peer_b_str && c.status == ContactStatus::Rejected)
+        );
+        assert!(
+            node_a
+                .send_direct_message(&peer_b_str, "hello anyway".to_string())
+                .await
+                .is_err()
+        );
+
+        node_a.stop().await;
+        node_b.stop().await;
     }
 }

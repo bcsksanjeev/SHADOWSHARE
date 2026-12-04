@@ -11,6 +11,15 @@ import { SendFilesPage } from "./pages/SendFilesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { getLocalIdentity } from "./services/identityService";
 import {
+  acceptContactRequest,
+  addContactRequest,
+  getMessagingState,
+  markConversationRead,
+  rejectContactRequest,
+  removeContact,
+  sendDirectMessage,
+} from "./services/messagingService";
+import {
   acceptConnectionRequest,
   configureBootstrapPeers,
   connectToPeer,
@@ -52,6 +61,7 @@ import {
   type HistoryCleanupScope,
 } from "./services/transferService";
 import type { PublicIdentityInfo } from "./types/identity";
+import type { MessagingSnapshot } from "./types/messaging";
 import type { NavSectionId } from "./types/navigation";
 import type { NetworkNodeStatus } from "./types/network";
 import type { AppRuntimeInfo } from "./types/system";
@@ -76,16 +86,20 @@ export function App() {
     useState<TransfersSnapshot | null>(null);
   const [torrentsState, setTorrentsState] =
     useState<TorrentEngineSnapshot | null>(null);
+  const [messagingState, setMessagingState] =
+    useState<MessagingSnapshot | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [transferActionBusy, setTransferActionBusy] = useState(false);
   const [torrentActionBusy, setTorrentActionBusy] = useState(false);
+  const [messagingBusy, setMessagingBusy] = useState(false);
   const [connectingPeerIds, setConnectingPeerIds] = useState<
     Record<string, boolean>
   >({});
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [torrentError, setTorrentError] = useState<string | null>(null);
+  const [messagingError, setMessagingError] = useState<string | null>(null);
   const [highlightedTransferId, setHighlightedTransferId] = useState<string | null>(null);
   const notifiedRequestIds = useRef<Set<string>>(new Set());
   const notifiedTransferIds = useRef<Set<string>>(new Set());
@@ -169,6 +183,17 @@ export function App() {
         // Handled when running in Tauri WebView runtime
       });
 
+    getMessagingState()
+      .then((snapshot) => {
+        if (mounted) {
+          setMessagingState(snapshot);
+          setMessagingError(null);
+        }
+      })
+      .catch(() => {
+        // Handled when running in Tauri WebView runtime
+      });
+
     return () => {
       mounted = false;
     };
@@ -231,6 +256,23 @@ export function App() {
     const timer = window.setInterval(refresh, 800);
     return () => window.clearInterval(timer);
   }, [hasTorrents, activeSection]);
+
+  // Poll direct messaging state, online presence, contact requests, and unread counts.
+  useEffect(() => {
+    if (nodeStatus?.state !== "Running" && activeSection !== "messages") {
+      return;
+    }
+
+    const refresh = () => {
+      getMessagingState()
+        .then((snapshot) => setMessagingState(snapshot))
+        .catch(() => {});
+    };
+
+    refresh();
+    const timer = window.setInterval(refresh, 600);
+    return () => window.clearInterval(timer);
+  }, [nodeStatus?.state, activeSection]);
 
   // Show an unobtrusive desktop notification when an incoming approval arrives in the background.
   useEffect(() => {
@@ -724,6 +766,93 @@ export function App() {
     [],
   );
 
+  const handleAddContactRequest = useCallback(
+    async (peerId: string, displayName: string | null): Promise<boolean> => {
+      setMessagingBusy(true);
+      setMessagingError(null);
+      try {
+        const snapshot = await addContactRequest(peerId, displayName);
+        setMessagingState(snapshot);
+        return true;
+      } catch (err) {
+        setMessagingError(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        setMessagingBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleAcceptContactRequest = useCallback(async (peerId: string) => {
+    setMessagingBusy(true);
+    setMessagingError(null);
+    try {
+      const snapshot = await acceptContactRequest(peerId);
+      setMessagingState(snapshot);
+    } catch (err) {
+      setMessagingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMessagingBusy(false);
+    }
+  }, []);
+
+  const handleRejectContactRequest = useCallback(async (peerId: string) => {
+    setMessagingBusy(true);
+    setMessagingError(null);
+    try {
+      const snapshot = await rejectContactRequest(peerId);
+      setMessagingState(snapshot);
+    } catch (err) {
+      setMessagingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMessagingBusy(false);
+    }
+  }, []);
+
+  const handleRemoveContact = useCallback(
+    async (peerId: string, deleteHistory: boolean) => {
+      setMessagingBusy(true);
+      setMessagingError(null);
+      try {
+        const snapshot = await removeContact(peerId, deleteHistory);
+        setMessagingState(snapshot);
+      } catch (err) {
+        setMessagingError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setMessagingBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleSendDirectMessage = useCallback(
+    async (peerId: string, body: string): Promise<boolean> => {
+      setMessagingError(null);
+      try {
+        const snapshot = await sendDirectMessage(peerId, body);
+        setMessagingState(snapshot);
+        return true;
+      } catch (err) {
+        setMessagingError(err instanceof Error ? err.message : String(err));
+        getMessagingState()
+          .then((snapshot) => setMessagingState(snapshot))
+          .catch(() => {});
+        return false;
+      }
+    },
+    [],
+  );
+
+  const handleMarkConversationRead = useCallback(async (peerId: string) => {
+    try {
+      const snapshot = await markConversationRead(peerId);
+      setMessagingState(snapshot);
+    } catch {
+      // Non-blocking UI unread clear
+    }
+  }, []);
+
   const activePendingRequest = nodeStatus?.pendingConnectionRequests[0] ?? null;
   const activePendingTransfer = transfersState?.pendingIncoming[0] ?? null;
   const incomingQueueCount = transfersState?.pendingIncoming.length ?? 0;
@@ -798,7 +927,21 @@ export function App() {
           />
         );
       case "messages":
-        return <MessagesPage onNavigate={handleSelectSection} />;
+        return (
+          <MessagesPage
+            nodeStatus={nodeStatus}
+            messagingState={messagingState}
+            messagingBusy={messagingBusy}
+            messagingError={messagingError}
+            onAddContactRequest={handleAddContactRequest}
+            onAcceptContactRequest={handleAcceptContactRequest}
+            onRejectContactRequest={handleRejectContactRequest}
+            onRemoveContact={handleRemoveContact}
+            onSendDirectMessage={handleSendDirectMessage}
+            onMarkConversationRead={handleMarkConversationRead}
+            onNavigate={handleSelectSection}
+          />
+        );
       case "rooms":
         return <PrivateRoomsPage onNavigate={handleSelectSection} />;
       case "channels":
@@ -839,6 +982,11 @@ export function App() {
       identityInfo={identityInfo}
       nodeStatus={nodeStatus}
       transfersState={transfersState}
+      unreadMessagesCount={
+        (messagingState?.totalUnreadCount ?? 0) +
+        (messagingState?.contacts.filter((c) => c.status === "PendingIncoming")
+          .length ?? 0)
+      }
     >
       {renderSection()}
       {activePendingRequest ? (

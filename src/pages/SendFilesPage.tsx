@@ -11,6 +11,8 @@ import {
   UserIdentityIcon,
 } from "../components/common/Icons";
 import { StatusBadge } from "../components/common/StatusBadge";
+import { GlobalPeerExplorerModal } from "../components/downloads/GlobalPeerExplorerModal";
+import { CreateTorrentModal } from "../components/explore/CreateTorrentModal";
 import { inspectLocalFiles } from "../services/transferService";
 import type { NavSectionId } from "../types/navigation";
 import type { NetworkNodeStatus, PeerDiscoverySource } from "../types/network";
@@ -147,6 +149,8 @@ export function SendFilesPage({
 
   // Stage 5A Global BitTorrent modals & metadata preview state
   const [showMagnetModal, setShowMagnetModal] = useState(false);
+  const [showCreateTorrentModal, setShowCreateTorrentModal] = useState(false);
+  const [showGlobalPeerExplorer, setShowGlobalPeerExplorer] = useState(false);
   const [magnetInput, setMagnetInput] = useState("");
   const [magnetPreview, setMagnetPreview] =
     useState<TorrentMetadataPreview | null>(null);
@@ -548,20 +552,43 @@ export function SendFilesPage({
 
               <button
                 type="button"
-                className="home-action-tile is-unavailable"
-                disabled
-                title="Torrent creation will be added in an upcoming stage"
+                className="home-action-tile"
+                onClick={() => setShowCreateTorrentModal(true)}
               >
                 <div className="home-action-head">
                   <span className="home-action-icon" aria-hidden="true">
                     <SendIcon />
                   </span>
-                  <span className="home-action-tag">Engine Pending</span>
+                  <span className="home-action-tag">Ready</span>
                 </div>
                 <div>
                   <div className="home-action-title">Create Torrent</div>
                   <div className="home-action-desc">
-                    Package files and share directly with peers worldwide.
+                    Package files or folders and share directly with peers
+                    worldwide.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="home-action-tile"
+                onClick={() => setShowGlobalPeerExplorer(true)}
+              >
+                <div className="home-action-head">
+                  <span className="home-action-icon" aria-hidden="true">
+                    <NetworkIcon />
+                  </span>
+                  <span className="home-action-tag">
+                    {torrentsState?.torrents.length
+                      ? `${torrentsState.torrents.length} Active`
+                      : "Inspector"}
+                  </span>
+                </div>
+                <div>
+                  <div className="home-action-title">Global Peer Explorer</div>
+                  <div className="home-action-desc">
+                    Inspect connected peers, seeders, and live swarm activity.
                   </div>
                 </div>
               </button>
@@ -1803,6 +1830,19 @@ export function SendFilesPage({
           </div>
         </div>
       ) : null}
+
+      <CreateTorrentModal
+        open={showCreateTorrentModal}
+        onClose={() => setShowCreateTorrentModal(false)}
+        onSharedStarted={() => {}}
+        onNavigateDownloads={() => onNavigate("downloads")}
+      />
+
+      <GlobalPeerExplorerModal
+        open={showGlobalPeerExplorer}
+        torrents={torrentsState?.torrents ?? []}
+        onClose={() => setShowGlobalPeerExplorer(false)}
+      />
     </div>
   );
 }

@@ -14,6 +14,7 @@ interface AppShellProps {
   identityInfo: PublicIdentityInfo | null;
   nodeStatus: NetworkNodeStatus | null;
   transfersState: TransfersSnapshot | null;
+  unreadMessagesCount?: number;
   globalMetrics?: GlobalNetworkMetrics | null;
   children: ReactNode;
 }
@@ -24,6 +25,7 @@ export function AppShell({
   identityInfo,
   nodeStatus,
   transfersState,
+  unreadMessagesCount = 0,
   globalMetrics = null,
   children,
 }: AppShellProps) {
@@ -37,6 +39,7 @@ export function AppShell({
           activeSection={activeSection}
           onSelectSection={onSelectSection}
           nodeStatus={nodeStatus}
+          unreadMessagesCount={unreadMessagesCount}
         />
         <div className="main-column">
           <TopBar
