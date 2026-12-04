@@ -1,5 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { MessagingSnapshot } from "../types/messaging";
+import type {
+  GlobalPresenceSnapshot,
+  MessagingSnapshot,
+} from "../types/messaging";
+import type { NetworkNodeStatus } from "../types/network";
 
 function ensureTauriRuntime(): void {
   if (!isTauri()) {
@@ -63,4 +67,26 @@ export async function markConversationRead(
 ): Promise<MessagingSnapshot> {
   ensureTauriRuntime();
   return invoke<MessagingSnapshot>("mark_conversation_read", { peerId });
+}
+
+export async function startAutoPresence(): Promise<NetworkNodeStatus> {
+  ensureTauriRuntime();
+  return invoke<NetworkNodeStatus>("start_auto_presence");
+}
+
+export async function getGlobalPresenceState(): Promise<GlobalPresenceSnapshot> {
+  ensureTauriRuntime();
+  return invoke<GlobalPresenceSnapshot>("get_global_presence_state");
+}
+
+export async function refreshGlobalPresence(): Promise<GlobalPresenceSnapshot> {
+  ensureTauriRuntime();
+  return invoke<GlobalPresenceSnapshot>("refresh_global_presence");
+}
+
+export async function connectAcceptedContact(
+  peerId: string,
+): Promise<MessagingSnapshot> {
+  ensureTauriRuntime();
+  return invoke<MessagingSnapshot>("connect_accepted_contact", { peerId });
 }

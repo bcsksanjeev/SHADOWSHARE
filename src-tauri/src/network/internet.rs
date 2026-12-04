@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
@@ -9,9 +10,19 @@ use serde::{Deserialize, Serialize};
 
 pub const SHADOWSHARE_KAD_PROTOCOL: &str = "/shadowshare/kad/1.0.0";
 pub const INTERNET_PRESENCE_TTL_SECS: u64 = 180;
+pub const GLOBAL_PRESENCE_TTL_SECS: u64 = 90;
 pub const INTERNET_PEER_DISCOVERY_TTL_SECS: u64 = 300;
+const MAX_DIRECTORY_ENTRIES: usize = 512;
+const OFFLINE_REPLAY_WINDOW_MS: u64 = 300_000;
 const PRESENCE_RECORD_PREFIX: &str = "/shadowshare/peer/";
 const PRESENCE_SIGNING_DOMAIN: &[u8] = b"SHADOWSHARE-INTERNET-PRESENCE-V2:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PresenceStatus {
+    #[default]
+    Online,
+    Offline,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLookupTarget {
@@ -26,6 +37,16 @@ pub struct VerifiedPeerPresence {
     pub expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDirectoryPresence {
+    pub peer_id: PeerId,
+    pub status: PresenceStatus,
+    pub direct_addrs: Vec<Multiaddr>,
+    pub signaling_addrs: Vec<Multiaddr>,
+    pub published_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PresencePayload {
@@ -35,6 +56,8 @@ struct PresencePayload {
     nat_signaling_routes: Vec<String>,
     published_at_ms: u64,
     ttl_secs: u64,
+    #[serde(default)]
+    status: PresenceStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,15 +257,48 @@ pub fn sign_peer_presence(
     ttl_secs: u64,
     now_ms: u64,
 ) -> Result<Vec<u8>, String> {
+    sign_presence_envelope(keypair, addresses, PresenceStatus::Online, ttl_secs, now_ms, false)
+}
+
+/// Signs an expiring Online or Offline presence announcement with optional local/private route allowance
+/// (private routes are stripped unless `allow_private_direct` is explicitly true in isolated test topologies).
+pub fn sign_presence_envelope(
+    keypair: &Keypair,
+    addresses: &[Multiaddr],
+    status: PresenceStatus,
+    ttl_secs: u64,
+    now_ms: u64,
+    allow_private_direct: bool,
+) -> Result<Vec<u8>, String> {
     let local_peer_id = keypair.public().to_peer_id();
-    let direct_addrs = filter_public_direct_addrs(addresses, local_peer_id);
-    let signaling_addrs = filter_signaling_addrs(addresses, local_peer_id);
+    let direct_addrs = if status == PresenceStatus::Offline {
+        Vec::new()
+    } else if allow_private_direct {
+        let mut out = Vec::new();
+        for addr in addresses {
+            if !is_relayed_multiaddr(addr) {
+                let full = ensure_peer_p2p_suffix(addr, local_peer_id);
+                if !out.contains(&full) {
+                    out.push(full);
+                }
+            }
+        }
+        out
+    } else {
+        filter_public_direct_addrs(addresses, local_peer_id)
+    };
+    let signaling_addrs = if status == PresenceStatus::Offline {
+        Vec::new()
+    } else {
+        filter_signaling_addrs(addresses, local_peer_id)
+    };
     let payload = PresencePayload {
         peer_id: local_peer_id.to_string(),
         direct_addresses: direct_addrs.into_iter().map(|a| a.to_string()).collect(),
         nat_signaling_routes: signaling_addrs.into_iter().map(|a| a.to_string()).collect(),
         published_at_ms: now_ms,
-        ttl_secs,
+        ttl_secs: if status == PresenceStatus::Offline { 0 } else { ttl_secs },
+        status,
     };
     let sign_bytes = canonical_presence_sign_bytes(&payload)?;
     let signature = keypair
@@ -325,6 +381,191 @@ pub fn verify_peer_presence(
         signaling_addrs,
         expires_at_ms,
     })
+}
+
+/// Verifies a signed directory presence announcement (`Online` or `Offline`) without trusting
+/// unauthenticated claims or stale/expired entries.
+pub fn verify_directory_presence(
+    raw_bytes: &[u8],
+    now_ms: u64,
+    allow_private_addrs: bool,
+) -> Result<VerifiedDirectoryPresence, String> {
+    let envelope: SignedPresenceEnvelope = serde_json::from_slice(raw_bytes)
+        .map_err(|e| format!("Invalid presence envelope format: {e}"))?;
+
+    let peer_id = PeerId::from_str(&envelope.payload.peer_id)
+        .map_err(|e| format!("Invalid PeerId in presence envelope: {e}"))?;
+
+    let pubkey = PublicKey::try_decode_protobuf(&envelope.public_key_protobuf)
+        .map_err(|e| format!("Invalid public key in presence envelope: {e}"))?;
+    if pubkey.to_peer_id() != peer_id {
+        return Err("Presence public key does not match PeerId.".to_string());
+    }
+
+    let sign_bytes = canonical_presence_sign_bytes(&envelope.payload)?;
+    if !pubkey.verify(&sign_bytes, &envelope.signature) {
+        return Err("Presence signature verification failed.".to_string());
+    }
+
+    let ttl_capped = envelope.payload.ttl_secs.min(INTERNET_PEER_DISCOVERY_TTL_SECS);
+    let expires_at_ms = envelope
+        .payload
+        .published_at_ms
+        .saturating_add(ttl_capped.saturating_mul(1000));
+
+    match envelope.payload.status {
+        PresenceStatus::Offline => {
+            if now_ms
+                > envelope
+                    .payload
+                    .published_at_ms
+                    .saturating_add(OFFLINE_REPLAY_WINDOW_MS)
+            {
+                return Err("Stale offline presence goodbye ignored.".to_string());
+            }
+            return Ok(VerifiedDirectoryPresence {
+                peer_id,
+                status: PresenceStatus::Offline,
+                direct_addrs: Vec::new(),
+                signaling_addrs: Vec::new(),
+                published_at_ms: envelope.payload.published_at_ms,
+                expires_at_ms: envelope.payload.published_at_ms,
+            });
+        }
+        PresenceStatus::Online => {
+            if now_ms > expires_at_ms {
+                return Err("Online presence record has expired.".to_string());
+            }
+        }
+    }
+
+    let mut direct_addrs = Vec::new();
+    for raw_addr in &envelope.payload.direct_addresses {
+        if let Ok(ma) = raw_addr.parse::<Multiaddr>() {
+            if !is_relayed_multiaddr(&ma) && (allow_private_addrs || is_public_multiaddr(&ma)) {
+                let normalized = ensure_peer_p2p_suffix(&ma, peer_id);
+                if !direct_addrs.contains(&normalized) {
+                    direct_addrs.push(normalized);
+                }
+            }
+        }
+    }
+
+    let mut signaling_addrs = Vec::new();
+    for raw_addr in &envelope.payload.nat_signaling_routes {
+        if let Ok(ma) = raw_addr.parse::<Multiaddr>() {
+            if is_relayed_multiaddr(&ma) {
+                let normalized = ensure_peer_p2p_suffix(&ma, peer_id);
+                if !signaling_addrs.contains(&normalized) {
+                    signaling_addrs.push(normalized);
+                }
+            }
+        }
+    }
+
+    Ok(VerifiedDirectoryPresence {
+        peer_id,
+        status: PresenceStatus::Online,
+        direct_addrs,
+        signaling_addrs,
+        published_at_ms: envelope.payload.published_at_ms,
+        expires_at_ms,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct StoredDirectoryEntry {
+    envelope_bytes: Vec<u8>,
+    verified: VerifiedDirectoryPresence,
+}
+
+/// In-memory bounded, expiring presence directory shared by SHADOWSHARE nodes and bootstrap helpers.
+/// Stores zero chat logs, zero contact graphs, and zero user profile metadata.
+#[derive(Debug, Default)]
+pub struct PresenceDirectory {
+    entries: BTreeMap<String, StoredDirectoryEntry>,
+    last_seen_published_ms: BTreeMap<String, u64>,
+}
+
+impl PresenceDirectory {
+    pub fn ingest(
+        &mut self,
+        raw_bytes: &[u8],
+        now_ms: u64,
+        allow_private_addrs: bool,
+    ) -> Result<VerifiedDirectoryPresence, String> {
+        let verified = verify_directory_presence(raw_bytes, now_ms, allow_private_addrs)?;
+        let peer_str = verified.peer_id.to_string();
+
+        if let Some(prev_ts) = self.last_seen_published_ms.get(&peer_str) {
+            if verified.published_at_ms < *prev_ts {
+                return Err("Ignored stale out-of-order presence envelope.".to_string());
+            }
+        }
+        self.last_seen_published_ms
+            .insert(peer_str.clone(), verified.published_at_ms);
+
+        match verified.status {
+            PresenceStatus::Offline => {
+                self.entries.remove(&peer_str);
+            }
+            PresenceStatus::Online => {
+                if self.entries.len() >= MAX_DIRECTORY_ENTRIES && !self.entries.contains_key(&peer_str) {
+                    self.prune_expired(now_ms);
+                    if self.entries.len() >= MAX_DIRECTORY_ENTRIES {
+                        if let Some(oldest_key) = self
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, e)| e.verified.expires_at_ms)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.entries.remove(&oldest_key);
+                        }
+                    }
+                }
+                self.entries.insert(
+                    peer_str,
+                    StoredDirectoryEntry {
+                        envelope_bytes: raw_bytes.to_vec(),
+                        verified: verified.clone(),
+                    },
+                );
+            }
+        }
+        Ok(verified)
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) -> Vec<PeerId> {
+        let expired_keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now_ms > e.verified.expires_at_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(expired_keys.len());
+        for key in expired_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                removed.push(entry.verified.peer_id);
+            }
+        }
+        removed
+    }
+
+    pub fn export_active(&mut self, now_ms: u64, limit: usize) -> Vec<Vec<u8>> {
+        self.prune_expired(now_ms);
+        let mut active: Vec<&StoredDirectoryEntry> = self.entries.values().collect();
+        active.sort_by(|a, b| b.verified.published_at_ms.cmp(&a.verified.published_at_ms));
+        active
+            .into_iter()
+            .take(limit)
+            .map(|e| e.envelope_bytes.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[cfg(test)]
@@ -418,5 +659,75 @@ mod tests {
         assert!(parse_peer_lookup_target(&manual_circuit).is_err());
         assert!(parse_infrastructure_multiaddr("/ip4/203.0.113.1/tcp/4001").is_err());
         assert!(parse_infrastructure_multiaddr(&full).is_ok());
+    }
+
+    #[test]
+    fn presence_directory_verifies_expires_and_removes_on_offline() {
+        let key_a = Keypair::generate_ed25519();
+        let peer_a = key_a.public().to_peer_id();
+        let pub_addr: Multiaddr = "/ip4/139.59.10.12/tcp/4001".parse().unwrap();
+        let priv_addr: Multiaddr = "/ip4/192.168.1.10/tcp/4001".parse().unwrap();
+
+        let mut dir = PresenceDirectory::default();
+        let online_env = sign_presence_envelope(
+            &key_a,
+            &[priv_addr, pub_addr],
+            PresenceStatus::Online,
+            60,
+            1_000_000,
+            false,
+        )
+        .unwrap();
+
+        let verified = dir.ingest(&online_env, 1_010_000, false).unwrap();
+        assert_eq!(verified.peer_id, peer_a);
+        assert_eq!(verified.status, PresenceStatus::Online);
+        assert_eq!(verified.direct_addrs.len(), 1);
+        assert!(verified.direct_addrs.iter().all(|a| !a.to_string().contains("192.168.")));
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir.export_active(1_010_000, 50).len(), 1);
+
+        // Older published_at_ms rollback attempt is rejected
+        let stale_env = sign_presence_envelope(
+            &key_a,
+            &[],
+            PresenceStatus::Online,
+            60,
+            900_000,
+            false,
+        )
+        .unwrap();
+        assert!(dir.ingest(&stale_env, 1_015_000, false).is_err());
+
+        // Unexpected crash without Offline goodbye: expired at 1_061_000 (> 1_000_000 + 60s)
+        let expired = dir.prune_expired(1_061_000);
+        assert_eq!(expired, vec![peer_a]);
+        assert_eq!(dir.len(), 0);
+
+        // Graceful shutdown Offline goodbye removes active peer immediately
+        let fresh_online = sign_presence_envelope(
+            &key_a,
+            &[],
+            PresenceStatus::Online,
+            90,
+            1_070_000,
+            false,
+        )
+        .unwrap();
+        dir.ingest(&fresh_online, 1_071_000, false).unwrap();
+        assert_eq!(dir.len(), 1);
+
+        let offline_env = sign_presence_envelope(
+            &key_a,
+            &[],
+            PresenceStatus::Offline,
+            0,
+            1_075_000,
+            false,
+        )
+        .unwrap();
+        let v_off = dir.ingest(&offline_env, 1_075_500, false).unwrap();
+        assert_eq!(v_off.status, PresenceStatus::Offline);
+        assert_eq!(dir.len(), 0);
     }
 }

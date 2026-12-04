@@ -1,7 +1,40 @@
 use tauri::State;
 
-use crate::messaging::state::MessagingSnapshot;
+use crate::identity::manager::IdentityService;
+use crate::identity::storage::default_secret_store;
+use crate::messaging::state::{GlobalPresenceSnapshot, MessagingSnapshot};
 use crate::network::node::NetworkManager;
+use crate::network::state::NetworkNodeStatus;
+
+#[tauri::command]
+pub async fn start_auto_presence(
+    network: State<'_, NetworkManager>,
+) -> Result<NetworkNodeStatus, String> {
+    let identity_service = IdentityService::new(default_secret_store());
+    network.start_auto_presence(&identity_service).await
+}
+
+#[tauri::command]
+pub async fn get_global_presence_state(
+    network: State<'_, NetworkManager>,
+) -> Result<GlobalPresenceSnapshot, String> {
+    Ok(network.global_presence_snapshot().await)
+}
+
+#[tauri::command]
+pub async fn refresh_global_presence(
+    network: State<'_, NetworkManager>,
+) -> Result<GlobalPresenceSnapshot, String> {
+    network.refresh_global_presence().await
+}
+
+#[tauri::command]
+pub async fn connect_accepted_contact(
+    peer_id: String,
+    network: State<'_, NetworkManager>,
+) -> Result<MessagingSnapshot, String> {
+    network.connect_accepted_contact(&peer_id).await
+}
 
 #[tauri::command]
 pub async fn get_messaging_state(

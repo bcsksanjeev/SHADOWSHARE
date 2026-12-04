@@ -3,7 +3,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libp2p::{Multiaddr, PeerId, autonat, swarm::DialError};
 
-use super::internet::{ensure_peer_p2p_suffix, is_public_multiaddr, is_relayed_multiaddr};
+use super::internet::{
+    PresenceStatus, VerifiedDirectoryPresence, ensure_peer_p2p_suffix, is_public_multiaddr,
+    is_relayed_multiaddr,
+};
 use super::logging::{ConnectionLifecycleLog, MAX_LIFECYCLE_LOG_ENTRIES};
 use super::state::{
     ConnectedPeerInfo, DirectConnectionStage, DiscoveredPeerInfo, InfrastructurePeerStatus,
@@ -52,6 +55,12 @@ pub struct RuntimeTelemetry {
     /// Never exposed as application peer routes or shareable addresses.
     pub peer_signaling_hints: BTreeMap<String, Vec<String>>,
     pub peer_signaling_deadlines: BTreeMap<String, (Instant, u64)>,
+    /// Peer-level presence deadlines for expiring Global Online Users directory entries.
+    pub peer_presence_deadlines: BTreeMap<String, (Instant, u64)>,
+    /// Peers whose last automatic direct dial / hole-punch attempt failed (`(reason, timestamp_ms)`).
+    pub unreachable_peers: BTreeMap<String, (String, u64)>,
+    /// Direct Noise-authenticated TCP peer IDs kept open for accepted direct messaging.
+    pub direct_messaging_peers: std::collections::BTreeSet<String>,
     pub local_discovery_active: bool,
     pub local_discovery_generation: u64,
     pub remote_discovery_states: BTreeMap<String, RemoteDiscoveryState>,
@@ -95,6 +104,9 @@ impl Default for RuntimeTelemetry {
             discovered_addr_expiry_ms: BTreeMap::new(),
             peer_signaling_hints: BTreeMap::new(),
             peer_signaling_deadlines: BTreeMap::new(),
+            peer_presence_deadlines: BTreeMap::new(),
+            unreachable_peers: BTreeMap::new(),
+            direct_messaging_peers: std::collections::BTreeSet::new(),
             local_discovery_active: false,
             local_discovery_generation: 0,
             remote_discovery_states: BTreeMap::new(),
@@ -217,10 +229,157 @@ impl RuntimeTelemetry {
                 max_expiry_ms = Some(max_expiry_ms.map_or(*exp_ms, |cur| cur.max(*exp_ms)));
             }
         }
+        if let Some((_, exp_ms)) = self.peer_presence_deadlines.get(peer_str) {
+            if record.addresses.is_empty() && !has_signaling {
+                best_source = PeerDiscoverySource::InternetDht;
+            }
+            max_expiry_ms = Some(max_expiry_ms.map_or(*exp_ms, |cur| cur.max(*exp_ms)));
+        }
 
         record.nat_signaling_available = has_signaling;
         record.discovery_source = best_source;
         record.expires_at_ms = max_expiry_ms;
+    }
+
+    pub fn mark_peer_unreachable(&mut self, peer_id: &str, reason: String, now_ms: u64) {
+        self.unreachable_peers
+            .insert(peer_id.to_string(), (reason, now_ms));
+        self.bump_status_version();
+    }
+
+    pub fn clear_peer_unreachable(&mut self, peer_id: &str) {
+        if self.unreachable_peers.remove(peer_id).is_some() {
+            self.bump_status_version();
+        }
+    }
+
+    /// Applies an authenticated directory presence event (`Online` or `Offline`) to telemetry.
+    pub fn apply_directory_presence(
+        &mut self,
+        verified: VerifiedDirectoryPresence,
+        local_peer_id: Option<&str>,
+        now: Instant,
+        now_ms: u64,
+        allow_private_addrs: bool,
+    ) -> bool {
+        let peer_str = verified.peer_id.to_string();
+        if local_peer_id == Some(peer_str.as_str()) || self.is_infrastructure_peer(&peer_str) {
+            return false;
+        }
+        let local_label = local_peer_id.unwrap_or("local");
+
+        if verified.status == PresenceStatus::Offline {
+            self.peer_presence_deadlines.remove(&peer_str);
+            self.peer_signaling_deadlines.remove(&peer_str);
+            self.peer_signaling_hints.remove(&peer_str);
+            self.unreachable_peers.remove(&peer_str);
+            let addr_keys: Vec<(String, String)> = self
+                .discovered_addr_deadlines
+                .keys()
+                .filter(|(p, _)| p == &peer_str)
+                .cloned()
+                .collect();
+            for key in addr_keys {
+                self.discovered_addr_deadlines.remove(&key);
+                self.discovered_addr_sources.remove(&key);
+                self.discovered_addr_expiry_ms.remove(&key);
+            }
+            if self.discovered_peers.remove(&peer_str).is_some() {
+                self.log_discovery_event(
+                    now_ms,
+                    local_label,
+                    "GlobalPresenceOffline",
+                    "Offline",
+                    Some(peer_str),
+                    None,
+                    None,
+                    "Peer signed Offline presence notification on graceful shutdown".to_string(),
+                    "remote",
+                );
+                self.bump_status_version();
+                return true;
+            }
+            return false;
+        }
+
+        let remaining_ms = verified.expires_at_ms.saturating_sub(now_ms).max(1_000);
+        let ttl = Duration::from_millis(remaining_ms);
+        let deadline = now + ttl;
+        self.peer_presence_deadlines
+            .insert(peer_str.clone(), (deadline, verified.expires_at_ms));
+        // Fresh online presence allows retrying previously unreachable peers
+        self.unreachable_peers.remove(&peer_str);
+
+        let is_new_peer = !self.discovered_peers.contains_key(&peer_str);
+        let is_connected = self.active_connections.contains_key(&peer_str);
+
+        {
+            let record = self
+                .discovered_peers
+                .entry(peer_str.clone())
+                .or_insert_with(|| DiscoveredPeerInfo {
+                    peer_id: peer_str.clone(),
+                    addresses: Vec::new(),
+                    first_discovered_at_ms: now_ms,
+                    last_discovered_at_ms: now_ms,
+                    is_connected,
+                    discovery_source: PeerDiscoverySource::InternetDht,
+                    nat_signaling_available: false,
+                    expires_at_ms: Some(verified.expires_at_ms),
+                });
+            record.last_discovered_at_ms = now_ms;
+            record.is_connected = is_connected;
+        }
+
+        for saddr in &verified.signaling_addrs {
+            if is_relayed_multiaddr(saddr) {
+                let canonical = ensure_peer_p2p_suffix(saddr, verified.peer_id).to_string();
+                let list = self.peer_signaling_hints.entry(peer_str.clone()).or_default();
+                if !list.contains(&canonical) {
+                    list.push(canonical);
+                }
+                self.peer_signaling_deadlines
+                    .insert(peer_str.clone(), (deadline, verified.expires_at_ms));
+            }
+        }
+
+        for addr in &verified.direct_addrs {
+            if is_relayed_multiaddr(addr) {
+                continue;
+            }
+            if !allow_private_addrs && !is_public_multiaddr(addr) {
+                continue;
+            }
+            let canonical_str = ensure_peer_p2p_suffix(addr, verified.peer_id).to_string();
+            let key = (peer_str.clone(), canonical_str.clone());
+            self.discovered_addr_deadlines.insert(key.clone(), deadline);
+            self.discovered_addr_sources
+                .insert(key.clone(), PeerDiscoverySource::InternetDht);
+            self.discovered_addr_expiry_ms
+                .insert(key, verified.expires_at_ms);
+            if let Some(record) = self.discovered_peers.get_mut(&peer_str) {
+                if !record.addresses.contains(&canonical_str) {
+                    record.addresses.push(canonical_str);
+                }
+            }
+        }
+
+        self.recompute_discovered_peer_metadata(&peer_str);
+        if is_new_peer {
+            self.log_discovery_event(
+                now_ms,
+                local_label,
+                "GlobalPresenceDiscovered",
+                "Online",
+                Some(peer_str),
+                None,
+                None,
+                "Verified expiring presence announcement from global directory".to_string(),
+                "remote",
+            );
+        }
+        self.bump_status_version();
+        true
     }
 
     pub fn sync_configured_bootstrap(&mut self, bootstrap_entries: &[(PeerId, Multiaddr)]) {
@@ -1183,6 +1342,44 @@ impl RuntimeTelemetry {
                 self.discovered_peers.remove(&peer_str);
                 removed_peers.push(peer_str.clone());
                 self.bump_status_version();
+            } else {
+                self.recompute_discovered_peer_metadata(&peer_str);
+            }
+        }
+
+        let expired_presence_peers: Vec<String> = self
+            .peer_presence_deadlines
+            .iter()
+            .filter(|(_, (deadline, _))| now >= *deadline)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for peer_str in expired_presence_peers {
+            self.peer_presence_deadlines.remove(&peer_str);
+            self.unreachable_peers.remove(&peer_str);
+            let still_has_addrs = self
+                .discovered_peers
+                .get(&peer_str)
+                .is_some_and(|r| !r.addresses.is_empty());
+            let still_has_hints = self
+                .peer_signaling_hints
+                .get(&peer_str)
+                .is_some_and(|v| !v.is_empty());
+            if !still_has_addrs && !still_has_hints {
+                if self.discovered_peers.remove(&peer_str).is_some() {
+                    removed_peers.push(peer_str.clone());
+                    self.log_discovery_event(
+                        now_ms,
+                        local_label,
+                        "GlobalPresenceExpired",
+                        "Expired",
+                        Some(peer_str),
+                        None,
+                        None,
+                        "Global presence record expired without heartbeat refresh".to_string(),
+                        "system",
+                    );
+                    self.bump_status_version();
+                }
             } else {
                 self.recompute_discovered_peer_metadata(&peer_str);
             }

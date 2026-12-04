@@ -9,15 +9,22 @@ import { MessagesPage } from "./pages/MessagesPage";
 import { PrivateRoomsPage } from "./pages/PrivateRoomsPage";
 import { SendFilesPage } from "./pages/SendFilesPage";
 import { SettingsPage } from "./pages/SettingsPage";
-import { getLocalIdentity } from "./services/identityService";
+import {
+  createLocalIdentity,
+  getLocalIdentity,
+} from "./services/identityService";
 import {
   acceptContactRequest,
   addContactRequest,
+  connectAcceptedContact,
+  getGlobalPresenceState,
   getMessagingState,
   markConversationRead,
+  refreshGlobalPresence,
   rejectContactRequest,
   removeContact,
   sendDirectMessage,
+  startAutoPresence,
 } from "./services/messagingService";
 import {
   acceptConnectionRequest,
@@ -61,7 +68,10 @@ import {
   type HistoryCleanupScope,
 } from "./services/transferService";
 import type { PublicIdentityInfo } from "./types/identity";
-import type { MessagingSnapshot } from "./types/messaging";
+import type {
+  GlobalPresenceSnapshot,
+  MessagingSnapshot,
+} from "./types/messaging";
 import type { NavSectionId } from "./types/navigation";
 import type { NetworkNodeStatus } from "./types/network";
 import type { AppRuntimeInfo } from "./types/system";
@@ -88,6 +98,8 @@ export function App() {
     useState<TorrentEngineSnapshot | null>(null);
   const [messagingState, setMessagingState] =
     useState<MessagingSnapshot | null>(null);
+  const [globalPresenceState, setGlobalPresenceState] =
+    useState<GlobalPresenceSnapshot | null>(null);
   const [networkActionBusy, setNetworkActionBusy] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [transferActionBusy, setTransferActionBusy] = useState(false);
@@ -143,8 +155,37 @@ export function App() {
       });
 
     getLocalIdentity()
-      .then((info) => {
-        if (mounted) setIdentityInfo(info);
+      .then(async (info) => {
+        if (!mounted) return;
+        let activeIdentity = info;
+        if (!activeIdentity.created) {
+          try {
+            activeIdentity = await createLocalIdentity();
+          } catch {
+            // Leave uncreated if keyring/store unavailable; user can inspect in Settings
+          }
+        }
+        if (!mounted) return;
+        setIdentityInfo(activeIdentity);
+
+        if (activeIdentity.created) {
+          try {
+            const started = await startAutoPresence();
+            if (mounted) {
+              commitNodeStatus(started, { isMutation: true });
+              setNetworkError(null);
+            }
+          } catch (err) {
+            if (mounted) {
+              setNetworkError(err instanceof Error ? err.message : String(err));
+            }
+          }
+          getGlobalPresenceState()
+            .then((gp) => {
+              if (mounted) setGlobalPresenceState(gp);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         // Handled explicitly in Settings and when starting node
@@ -267,10 +308,13 @@ export function App() {
       getMessagingState()
         .then((snapshot) => setMessagingState(snapshot))
         .catch(() => {});
+      getGlobalPresenceState()
+        .then((gp) => setGlobalPresenceState(gp))
+        .catch(() => {});
     };
 
     refresh();
-    const timer = window.setInterval(refresh, 600);
+    const timer = window.setInterval(refresh, 700);
     return () => window.clearInterval(timer);
   }, [nodeStatus?.state, activeSection]);
 
@@ -773,9 +817,15 @@ export function App() {
       try {
         const snapshot = await addContactRequest(peerId, displayName);
         setMessagingState(snapshot);
+        getGlobalPresenceState()
+          .then((gp) => setGlobalPresenceState(gp))
+          .catch(() => {});
         return true;
       } catch (err) {
         setMessagingError(err instanceof Error ? err.message : String(err));
+        getGlobalPresenceState()
+          .then((gp) => setGlobalPresenceState(gp))
+          .catch(() => {});
         return false;
       } finally {
         setMessagingBusy(false);
@@ -850,6 +900,38 @@ export function App() {
       setMessagingState(snapshot);
     } catch {
       // Non-blocking UI unread clear
+    }
+  }, []);
+
+  const handleRefreshGlobalPresence = useCallback(async () => {
+    setMessagingBusy(true);
+    setMessagingError(null);
+    try {
+      const gp = await refreshGlobalPresence();
+      setGlobalPresenceState(gp);
+    } catch (err) {
+      setMessagingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMessagingBusy(false);
+    }
+  }, []);
+
+  const handleConnectAcceptedContact = useCallback(async (peerId: string) => {
+    setMessagingBusy(true);
+    setMessagingError(null);
+    try {
+      const snapshot = await connectAcceptedContact(peerId);
+      setMessagingState(snapshot);
+      getGlobalPresenceState()
+        .then((gp) => setGlobalPresenceState(gp))
+        .catch(() => {});
+    } catch (err) {
+      setMessagingError(err instanceof Error ? err.message : String(err));
+      getGlobalPresenceState()
+        .then((gp) => setGlobalPresenceState(gp))
+        .catch(() => {});
+    } finally {
+      setMessagingBusy(false);
     }
   }, []);
 
@@ -931,6 +1013,7 @@ export function App() {
           <MessagesPage
             nodeStatus={nodeStatus}
             messagingState={messagingState}
+            globalPresenceState={globalPresenceState}
             messagingBusy={messagingBusy}
             messagingError={messagingError}
             onAddContactRequest={handleAddContactRequest}
@@ -938,6 +1021,9 @@ export function App() {
             onRejectContactRequest={handleRejectContactRequest}
             onRemoveContact={handleRemoveContact}
             onSendDirectMessage={handleSendDirectMessage}
+            onConnectAcceptedContact={handleConnectAcceptedContact}
+            onRefreshGlobalPresence={handleRefreshGlobalPresence}
+            onConfigureBootstrap={handleConfigureBootstrap}
             onMarkConversationRead={handleMarkConversationRead}
             onNavigate={handleSelectSection}
           />

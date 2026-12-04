@@ -1,14 +1,16 @@
 mod commands;
 mod identity;
 mod messaging;
-mod network;
+pub mod network;
 mod torrent;
 mod transfer;
 
 use commands::identity::{create_local_identity, get_local_identity};
 use commands::messaging::{
-    accept_contact_request, add_contact_request, get_messaging_state, mark_conversation_read,
-    reject_contact_request, remove_contact, send_direct_message,
+    accept_contact_request, add_contact_request, connect_accepted_contact,
+    get_global_presence_state, get_messaging_state, mark_conversation_read,
+    refresh_global_presence, reject_contact_request, remove_contact, send_direct_message,
+    start_auto_presence,
 };
 use commands::network::{
     accept_connection_request, configure_bootstrap_peers, connect_to_peer,
@@ -55,12 +57,14 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("ShadowShareData"));
             let db_path = app_data_dir.join("shadowshare_transfers.db");
             let messages_db_path = app_data_dir.join("shadowshare_messages.db");
+            let bootstrap_config_path = app_data_dir.join("bootstrap_peers.json");
             let torrent_download_dir = download_dir.join("Torrents");
             let torrent_persist_dir = app_data_dir.join("torrent_session");
 
             let manager = app.state::<NetworkManager>();
             tauri::async_runtime::block_on(manager.configure_storage(download_dir, db_path));
             tauri::async_runtime::block_on(manager.configure_messaging_storage(messages_db_path));
+            tauri::async_runtime::block_on(manager.configure_bootstrap_storage(bootstrap_config_path));
 
             let torrent_manager = app.state::<TorrentManager>();
             let has_persisted_session = torrent_persist_dir.exists()
@@ -137,11 +141,17 @@ pub fn run() {
             remove_contact,
             send_direct_message,
             mark_conversation_read,
+            start_auto_presence,
+            get_global_presence_state,
+            refresh_global_presence,
+            connect_accepted_contact,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                let nm = app_handle.state::<NetworkManager>();
+                tauri::async_runtime::block_on(nm.stop());
                 let tm = app_handle.state::<TorrentManager>();
                 tauri::async_runtime::block_on(tm.shutdown());
             }

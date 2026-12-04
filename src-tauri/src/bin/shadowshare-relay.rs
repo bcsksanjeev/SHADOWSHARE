@@ -1,16 +1,19 @@
 use std::env;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat,
     core::multiaddr::Protocol,
     identify, kad, noise, ping, relay,
+    request_response::{self, ProtocolSupport},
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux,
 };
 use libp2p_identity::Keypair;
+use shadowshare_lib::network::behaviour::{GLOBAL_PRESENCE_PROTOCOL, PresenceAck, PresenceWire};
+use shadowshare_lib::network::internet::PresenceDirectory;
 
 const SHADOWSHARE_KAD_PROTOCOL: &str = "/shadowshare/kad/1.0.0";
 const PRESENCE_TTL_SECS: u64 = 180;
@@ -27,6 +30,14 @@ struct RelayNodeBehaviour {
     relay: relay::Behaviour,
     autonat: autonat::Behaviour,
     kad: kad::Behaviour<kad::store::MemoryStore>,
+    presence: request_response::json::Behaviour<PresenceWire, PresenceAck>,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn load_or_generate_keypair(key_path: Option<&PathBuf>) -> Result<Keypair, String> {
@@ -130,6 +141,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
+    let presence = request_response::json::Behaviour::new(
+        [(
+            StreamProtocol::new(GLOBAL_PRESENCE_PROTOCOL),
+            ProtocolSupport::Full,
+        )],
+        request_response::Config::default().with_request_timeout(Duration::from_secs(10)),
+    );
+
     let behaviour = RelayNodeBehaviour {
         identify: identify::Behaviour::new(
             identify::Config::new("/shadowshare/0.1.0".to_string(), keypair.public())
@@ -139,7 +158,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         relay: relay::Behaviour::new(local_peer_id, relay_config),
         autonat: autonat_behaviour,
         kad: kad_behaviour,
+        presence,
     };
+    let mut presence_dir = PresenceDirectory::default();
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -198,6 +219,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 autonat::Event::InboundProbe(ev),
             )) => {
                 println!("[AutoNAT Probe] {ev:?}");
+            }
+            SwarmEvent::Behaviour(RelayNodeBehaviourEvent::Presence(
+                request_response::Event::Message { peer, message, .. },
+            )) => {
+                let now_ms = current_epoch_ms();
+                if let request_response::Message::Request {
+                    request, channel, ..
+                } = message
+                {
+                    let ack = match request {
+                        PresenceWire::Announce { envelope } => {
+                            match presence_dir.ingest(&envelope, now_ms, allow_private_autonat) {
+                                Ok(verified) if verified.peer_id == peer => PresenceAck::Stored,
+                                Ok(_) => PresenceAck::Rejected {
+                                    reason: "Sender PeerId does not match presence PeerId."
+                                        .to_string(),
+                                },
+                                Err(err) => PresenceAck::Rejected { reason: err },
+                            }
+                        }
+                        PresenceWire::FetchDirectory { limit } => PresenceAck::Directory {
+                            entries: presence_dir.export_active(now_ms, limit.min(200)),
+                        },
+                    };
+                    let _ = swarm.behaviour_mut().presence.send_response(channel, ack);
+                }
             }
             _ => {}
         }

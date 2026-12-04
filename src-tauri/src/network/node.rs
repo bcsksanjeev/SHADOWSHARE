@@ -29,7 +29,10 @@ use crate::identity::manager::IdentityService;
 use crate::identity::storage::SecretStore;
 use crate::messaging::{
     registry::MessagingRegistry,
-    state::MessagingSnapshot,
+    state::{
+        ContactStatus, GlobalOnlinePeerInfo, GlobalPeerPresenceStatus, GlobalPresenceSnapshot,
+        MessagingSnapshot,
+    },
     store::MessageStore,
 };
 use crate::transfer::{
@@ -44,8 +47,9 @@ use crate::transfer::{
 };
 
 use super::behaviour::{
-    ApprovalRequest, ApprovalResponse, DirectMessageAck, DirectMessageWire, MDNS_QUERY_INTERVAL,
-    MDNS_RECORD_TTL, PeerControlAck, PeerControlMessage, ShadowBehaviour, ShadowBehaviourEvent,
+    ApprovalRequest, ApprovalResponse, DirectMessageAck, DirectMessageWire,
+    GLOBAL_PRESENCE_PROTOCOL, MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, PeerControlAck,
+    PeerControlMessage, PresenceAck, PresenceWire, ShadowBehaviour, ShadowBehaviourEvent,
 };
 use super::error::NetworkError;
 use super::events::{
@@ -53,10 +57,11 @@ use super::events::{
     verify_expected_peer_id,
 };
 use super::internet::{
-    INTERNET_PEER_DISCOVERY_TTL_SECS, INTERNET_PRESENCE_TTL_SECS, PeerLookupTarget,
-    SHADOWSHARE_KAD_PROTOCOL, ensure_peer_p2p_suffix, is_public_multiaddr, is_relayed_multiaddr,
-    kad_record_key_for_peer, parse_infrastructure_multiaddr, parse_peer_lookup_target,
-    peer_id_from_kad_key, sign_peer_presence, strip_trailing_p2p, verify_peer_presence,
+    GLOBAL_PRESENCE_TTL_SECS, INTERNET_PEER_DISCOVERY_TTL_SECS, INTERNET_PRESENCE_TTL_SECS,
+    PeerLookupTarget, PresenceDirectory, PresenceStatus, SHADOWSHARE_KAD_PROTOCOL,
+    ensure_peer_p2p_suffix, is_public_multiaddr, is_relayed_multiaddr, kad_record_key_for_peer,
+    parse_infrastructure_multiaddr, parse_peer_lookup_target, peer_id_from_kad_key,
+    sign_peer_presence, sign_presence_envelope, strip_trailing_p2p, verify_peer_presence,
 };
 use super::logging::ConnectionLifecycleLog;
 use super::mdns_discovery::ShadowMdnsEvent;
@@ -76,7 +81,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_DIAL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DCUTR_PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(12);
-const PRESENCE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(120);
+const PRESENCE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+const DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(12);
 
 fn next_discovery_generation(current: u64) -> u64 {
     current.saturating_add(1).max(current_epoch_ms())
@@ -106,7 +112,18 @@ enum SwarmCommand {
         peer_id: PeerId,
         direct_addresses: Vec<Multiaddr>,
         signaling_addresses: Vec<Multiaddr>,
+        require_connection_approval: bool,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    SyncGlobalPresence {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PublishOfflineNow {
+        reply: oneshot::Sender<()>,
+    },
+    PromoteDirectMessagingPeer {
+        peer_id: PeerId,
+        reply: oneshot::Sender<bool>,
     },
     AcceptRequest {
         request_id: String,
@@ -167,6 +184,7 @@ enum DialPhase {
 
 struct PendingDialAttempt {
     current_dial_id: ConnectionId,
+    require_connection_approval: bool,
     phase: DialPhase,
     reply: oneshot::Sender<Result<(), String>>,
 }
@@ -174,6 +192,7 @@ struct PendingDialAttempt {
 struct PendingPostDcutrApproval {
     direct_conn_id: ConnectionId,
     direct_addr: String,
+    require_connection_approval: bool,
     started_at: Instant,
     reply: Option<oneshot::Sender<Result<(), String>>>,
 }
@@ -330,6 +349,8 @@ struct NetworkInner {
     // Stage 2.6 Internet P2P config (direct P2P + optional signaling-only DCUtR helpers)
     internet_enabled: bool,
     configured_bootstrap_peers: Vec<(PeerId, Multiaddr)>,
+    bootstrap_config_path: Option<PathBuf>,
+    auto_presence_error: Option<String>,
     autonat_only_global_ips: bool,
     autonat_boot_delay: Duration,
     dcutr_punch_timeout: Duration,
@@ -371,6 +392,8 @@ impl Default for NetworkInner {
             transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
             internet_enabled: false,
             configured_bootstrap_peers,
+            bootstrap_config_path: None,
+            auto_presence_error: None,
             autonat_only_global_ips: true,
             autonat_boot_delay: Duration::from_secs(3),
             dcutr_punch_timeout: DEFAULT_DCUTR_PUNCH_TIMEOUT,
@@ -519,6 +542,33 @@ impl NetworkManager {
                     reg.storage_status = format!("SQLite unavailable: {err}");
                 }
             }
+        }
+    }
+
+    /// Configures persistent storage (`bootstrap_peers.json`) for configured Internet bootstrap helpers.
+    pub async fn configure_bootstrap_storage(&self, config_path: PathBuf) {
+        let mut loaded: Vec<(PeerId, Multiaddr)> = Vec::new();
+        if let Ok(raw) = std::fs::read_to_string(&config_path) {
+            if let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) {
+                for token in entries {
+                    if let Ok(entry) = parse_infrastructure_multiaddr(&token) {
+                        if !loaded.contains(&entry) {
+                            loaded.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        let mut guard = self.inner.lock().await;
+        guard.bootstrap_config_path = Some(config_path);
+        for entry in loaded {
+            if !guard.configured_bootstrap_peers.contains(&entry) {
+                guard.configured_bootstrap_peers.push(entry);
+            }
+        }
+        let cfg_clone = guard.configured_bootstrap_peers.clone();
+        if let Ok(mut t) = guard.telemetry.lock() {
+            t.sync_configured_bootstrap(&cfg_clone);
         }
     }
 
@@ -941,18 +991,31 @@ impl NetworkManager {
             }
         }
 
-        let cmd_tx = {
+        let (cmd_tx, boot_cfg_path) = {
             let mut guard = self.inner.lock().await;
             guard.configured_bootstrap_peers = parsed_boot.clone();
             if let Ok(mut t) = guard.telemetry.lock() {
                 t.sync_configured_bootstrap(&parsed_boot);
             }
-            if guard.state == NodeLifecycleState::Running {
-                guard.command_tx.clone()
-            } else {
-                None
-            }
+            (
+                if guard.state == NodeLifecycleState::Running {
+                    guard.command_tx.clone()
+                } else {
+                    None
+                },
+                guard.bootstrap_config_path.clone(),
+            )
         };
+
+        if let Some(path) = boot_cfg_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let as_strings: Vec<String> = parsed_boot.iter().map(|(_, a)| a.to_string()).collect();
+            if let Ok(json) = serde_json::to_string_pretty(&as_strings) {
+                let _ = std::fs::write(&path, json);
+            }
+        }
 
         if let Some(tx) = cmd_tx {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -1012,6 +1075,32 @@ impl NetworkManager {
             false,
         )
         .await
+    }
+
+    /// Automatically enables both Local Network discovery (mDNS) and Internet-wide Presence/P2P
+    /// upon launching SHADOWSHARE so users become discoverable right away without manual steps.
+    pub async fn start_auto_presence<S: SecretStore>(
+        &self,
+        identity_service: &IdentityService<S>,
+    ) -> Result<NetworkNodeStatus, String> {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.internet_enabled = true;
+            guard.auto_presence_error = None;
+        }
+        let lan_res = self.start_local_network_discovery(identity_service).await;
+        if let Err(err) = lan_res {
+            let mut guard = self.inner.lock().await;
+            guard.auto_presence_error = Some(err.clone());
+            return Err(err);
+        }
+        let inet_res = self.enable_internet_connectivity(identity_service).await;
+        if let Err(err) = inet_res {
+            let mut guard = self.inner.lock().await;
+            guard.auto_presence_error = Some(err.clone());
+            return Err(err);
+        }
+        inet_res
     }
 
     /// Disables Internet-wide connectivity (stops DHT advertising and relay circuit reservations)
@@ -1279,6 +1368,7 @@ impl NetworkManager {
                 peer_id: target_peer,
                 direct_addresses,
                 signaling_addresses,
+                require_connection_approval: true,
                 reply: reply_tx,
             })
             .await
@@ -1917,6 +2007,25 @@ impl NetworkManager {
     }
 
     pub async fn stop(&self) -> NetworkNodeStatus {
+        let offline_cmd = {
+            let guard = self.inner.lock().await;
+            if guard.state == NodeLifecycleState::Running {
+                guard.command_tx.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = offline_cmd {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(SwarmCommand::PublishOfflineNow { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(450), reply_rx).await;
+            }
+        }
+
         let stop_discovery_cmd = {
             let guard = self.inner.lock().await;
             if guard.state == NodeLifecycleState::Running
@@ -2089,7 +2198,13 @@ impl NetworkManager {
         let online_peers: HashSet<String> = guard
             .telemetry
             .lock()
-            .map(|t| t.active_connections.keys().cloned().collect())
+            .map(|t| {
+                t.active_connections
+                    .keys()
+                    .chain(t.direct_messaging_peers.iter())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let node_running = status.state == NodeLifecycleState::Running;
         if let Ok(reg) = guard.messaging.lock() {
@@ -2097,6 +2212,399 @@ impl NetworkManager {
         } else {
             MessagingRegistry::default().snapshot(status.local_peer_id, node_running, &online_peers)
         }
+    }
+
+    pub async fn global_presence_snapshot(&self) -> GlobalPresenceSnapshot {
+        let status = self.status().await;
+        let guard = self.inner.lock().await;
+        let node_running = status.state == NodeLifecycleState::Running;
+        let local_presence_active =
+            node_running && (guard.internet_enabled || status.discovery_state == DiscoveryState::Active);
+        let auto_presence_error = guard.auto_presence_error.clone();
+        let contacts_map = guard
+            .messaging
+            .lock()
+            .map(|reg| reg.contacts.clone())
+            .unwrap_or_default();
+
+        let (peers, bootstrap_peers) = if let Ok(t) = guard.telemetry.lock() {
+            let mut collected: BTreeMap<String, GlobalOnlinePeerInfo> = BTreeMap::new();
+            let now_ms = current_epoch_ms();
+
+            for (pid_str, discovered) in &t.discovered_peers {
+                if status.local_peer_id.as_deref() == Some(pid_str.as_str())
+                    || t.is_infrastructure_peer(pid_str)
+                {
+                    continue;
+                }
+                let contact = contacts_map.get(pid_str);
+                let contact_status = contact.map(|c| c.status);
+                let is_directly_connected = t.active_connections.contains_key(pid_str)
+                    || (contact_status == Some(ContactStatus::Accepted)
+                        && t.direct_messaging_peers.contains(pid_str));
+                let is_connecting = t.connection_states.get(pid_str).is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        PeerConnectionState::Connecting | PeerConnectionState::PendingApproval
+                    )
+                });
+                let unreachable_info = t.unreachable_peers.get(pid_str);
+
+                let (peer_status, status_detail) = if is_directly_connected {
+                    (
+                        GlobalPeerPresenceStatus::Connected,
+                        "Direct Noise-encrypted P2P connection active.".to_string(),
+                    )
+                } else if is_connecting {
+                    (
+                        GlobalPeerPresenceStatus::Connecting,
+                        "Attempting direct TCP connection / NAT traversal.".to_string(),
+                    )
+                } else if let Some((reason, _)) = unreachable_info {
+                    (GlobalPeerPresenceStatus::Unreachable, reason.clone())
+                } else {
+                    let route_note = if !discovered.addresses.is_empty() && discovered.nat_signaling_available {
+                        "Online · Direct route + NAT hole-punch coordination available"
+                    } else if !discovered.addresses.is_empty() {
+                        "Online · Direct route available"
+                    } else if discovered.nat_signaling_available {
+                        "Online · DCUtR NAT traversal signaling available"
+                    } else {
+                        "Online · Peer behind NAT/CGNAT (direct dial may require matching hole punch)"
+                    };
+                    (GlobalPeerPresenceStatus::Online, route_note.to_string())
+                };
+
+                let short_pid = if pid_str.len() > 20 {
+                    format!("Peer {}...{}", &pid_str[..8], &pid_str[pid_str.len() - 6..])
+                } else {
+                    format!("Peer {pid_str}")
+                };
+                let display_label = contact
+                    .and_then(|c| c.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(short_pid);
+
+                collected.insert(
+                    pid_str.clone(),
+                    GlobalOnlinePeerInfo {
+                        peer_id: pid_str.clone(),
+                        display_label,
+                        status: peer_status,
+                        contact_status,
+                        discovery_source: discovered.discovery_source,
+                        first_seen_at_ms: discovered.first_discovered_at_ms,
+                        last_seen_at_ms: discovered.last_discovered_at_ms,
+                        expires_at_ms: discovered.expires_at_ms,
+                        reachable_via_direct_addr: !discovered.addresses.is_empty(),
+                        nat_signaling_available: discovered.nat_signaling_available,
+                        status_detail,
+                    },
+                );
+            }
+
+            for (pid_str, active) in &t.active_connections {
+                if collected.contains_key(pid_str)
+                    || status.local_peer_id.as_deref() == Some(pid_str.as_str())
+                    || t.is_infrastructure_peer(pid_str)
+                {
+                    continue;
+                }
+                let contact = contacts_map.get(pid_str);
+                let short_pid = if pid_str.len() > 20 {
+                    format!("Peer {}...{}", &pid_str[..8], &pid_str[pid_str.len() - 6..])
+                } else {
+                    format!("Peer {pid_str}")
+                };
+                let display_label = contact
+                    .and_then(|c| c.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(short_pid);
+                collected.insert(
+                    pid_str.clone(),
+                    GlobalOnlinePeerInfo {
+                        peer_id: pid_str.clone(),
+                        display_label,
+                        status: GlobalPeerPresenceStatus::Connected,
+                        contact_status: contact.map(|c| c.status),
+                        discovery_source: PeerDiscoverySource::Manual,
+                        first_seen_at_ms: active.connected_at_ms,
+                        last_seen_at_ms: now_ms,
+                        expires_at_ms: None,
+                        reachable_via_direct_addr: true,
+                        nat_signaling_available: false,
+                        status_detail: "Direct Noise-encrypted P2P connection active.".to_string(),
+                    },
+                );
+            }
+
+            let mut peer_list: Vec<GlobalOnlinePeerInfo> = collected.into_values().collect();
+            peer_list.sort_by(|a, b| {
+                let rank = |s: GlobalPeerPresenceStatus| match s {
+                    GlobalPeerPresenceStatus::Connected => 0u8,
+                    GlobalPeerPresenceStatus::Connecting => 1,
+                    GlobalPeerPresenceStatus::Online => 2,
+                    GlobalPeerPresenceStatus::Unreachable => 3,
+                };
+                rank(a.status)
+                    .cmp(&rank(b.status))
+                    .then_with(|| b.last_seen_at_ms.cmp(&a.last_seen_at_ms))
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+            });
+            (peer_list, t.bootstrap_peers.values().cloned().collect::<Vec<_>>())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let bootstrap_connected_count = bootstrap_peers
+            .iter()
+            .filter(|b| b.status == InfrastructureStatus::Connected)
+            .count();
+        let bootstrap_configured_count = bootstrap_peers.len();
+
+        GlobalPresenceSnapshot {
+            local_peer_id: status.local_peer_id,
+            node_running,
+            local_presence_active,
+            auto_presence_error,
+            bootstrap_connected_count,
+            bootstrap_configured_count,
+            bootstrap_peers,
+            online_user_count: peers.len(),
+            peers,
+            nat_limitation_note: "Direct P2P only: discovery never relays private chats or files. Peers behind symmetric NAT or carrier-grade NAT (CGNAT) without a mutually punchable port may report Unreachable even when Online."
+                .to_string(),
+        }
+    }
+
+    pub async fn refresh_global_presence(&self) -> Result<GlobalPresenceSnapshot, String> {
+        let cmd_tx = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            if let Ok(mut t) = guard.telemetry.lock() {
+                t.unreachable_peers.clear();
+                t.bump_status_version();
+            }
+            guard.command_tx.clone()
+        };
+
+        if let Some(tx) = cmd_tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(SwarmCommand::SyncGlobalPresence { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reply_rx).await;
+            }
+        }
+        Ok(self.global_presence_snapshot().await)
+    }
+
+    async fn ensure_direct_messaging_connection(
+        &self,
+        target_peer: PeerId,
+        target_peer_str: &str,
+    ) -> Result<(), String> {
+        let (command_tx, telemetry, direct_addrs, signaling_addrs, internet_enabled, wait_timeout) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+            let (already_open, direct, signaling) = {
+                let mut t = guard
+                    .telemetry
+                    .lock()
+                    .map_err(|_| "Telemetry lock poisoned.".to_string())?;
+                if t.active_connections.contains_key(target_peer_str)
+                    || t.direct_messaging_peers.contains(target_peer_str)
+                {
+                    (true, Vec::new(), Vec::new())
+                } else {
+                    t.clear_peer_unreachable(target_peer_str);
+                    let mut direct = Vec::new();
+                    if let Some(d) = t.discovered_peers.get(target_peer_str) {
+                        for raw in &d.addresses {
+                            if let Ok(addr) = raw.parse::<Multiaddr>() {
+                                if !is_relayed_multiaddr(&addr) && !direct.contains(&addr) {
+                                    direct.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    let mut signaling = Vec::new();
+                    if let Some(hints) = t.peer_signaling_hints.get(target_peer_str) {
+                        for raw in hints {
+                            if let Ok(addr) = raw.parse::<Multiaddr>() {
+                                if is_relayed_multiaddr(&addr) {
+                                    let clean = ensure_peer_p2p_suffix(&addr, target_peer);
+                                    if !signaling.contains(&clean) {
+                                        signaling.push(clean);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if signaling.is_empty() && guard.internet_enabled {
+                        for boot in t.bootstrap_peers.values() {
+                            if boot.signaling_ready {
+                                if let Ok(boot_ma) = boot.address.parse::<Multiaddr>() {
+                                    let synthesized = boot_ma
+                                        .with(Protocol::P2pCircuit)
+                                        .with(Protocol::P2p(target_peer));
+                                    if !signaling.contains(&synthesized) {
+                                        signaling.push(synthesized);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (false, direct, signaling)
+                }
+            };
+            if already_open {
+                return Ok(());
+            }
+            (
+                command_tx,
+                Arc::clone(&guard.telemetry),
+                direct,
+                signaling,
+                guard.internet_enabled,
+                DIAL_TIMEOUT + DIRECT_DIAL_FALLBACK_TIMEOUT + guard.dcutr_punch_timeout + Duration::from_secs(4),
+            )
+        };
+
+        let mut resolved_direct = direct_addrs;
+        let mut resolved_signaling = signaling_addrs;
+
+        if resolved_direct.is_empty() && resolved_signaling.is_empty() && internet_enabled {
+            let (sync_tx, sync_rx) = oneshot::channel();
+            let _ = command_tx
+                .send(SwarmCommand::SyncGlobalPresence { reply: sync_tx })
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), sync_rx).await;
+
+            let (lk_tx, lk_rx) = oneshot::channel();
+            let _ = command_tx
+                .send(SwarmCommand::LookupPeer {
+                    peer_id: target_peer,
+                    reply: lk_tx,
+                })
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), lk_rx).await;
+
+            if let Ok(t) = telemetry.lock() {
+                if let Some(d) = t.discovered_peers.get(target_peer_str) {
+                    for raw in &d.addresses {
+                        if let Ok(addr) = raw.parse::<Multiaddr>() {
+                            if !is_relayed_multiaddr(&addr) && !resolved_direct.contains(&addr) {
+                                resolved_direct.push(addr);
+                            }
+                        }
+                    }
+                }
+                if let Some(hints) = t.peer_signaling_hints.get(target_peer_str) {
+                    for raw in hints {
+                        if let Ok(addr) = raw.parse::<Multiaddr>() {
+                            if is_relayed_multiaddr(&addr) {
+                                let clean = ensure_peer_p2p_suffix(&addr, target_peer);
+                                if !resolved_signaling.contains(&clean) {
+                                    resolved_signaling.push(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if resolved_direct.is_empty() && resolved_signaling.is_empty() {
+            let reason = "Peer is unreachable: no public IP address, LAN mDNS route, or DCUtR NAT traversal helper is available (peer may be offline or behind symmetric NAT/CGNAT)."
+                .to_string();
+            if let Ok(mut t) = telemetry.lock() {
+                t.mark_peer_unreachable(target_peer_str, reason.clone(), current_epoch_ms());
+            }
+            return Err(reason);
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(SwarmCommand::DialPeer {
+                peer_id: target_peer,
+                direct_addresses: resolved_direct,
+                signaling_addresses: resolved_signaling,
+                require_connection_approval: false,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| NetworkError::NodeNotRunning.to_string())?;
+
+        match tokio::time::timeout(wait_timeout, reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.mark_peer_unreachable(target_peer_str, err.clone(), current_epoch_ms());
+                }
+                Err(err)
+            }
+            _ => {
+                let err = "Timed out attempting direct connection (NAT/CGNAT firewall or peer offline)."
+                    .to_string();
+                if let Ok(mut t) = telemetry.lock() {
+                    t.mark_peer_unreachable(target_peer_str, err.clone(), current_epoch_ms());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn connect_accepted_contact(
+        &self,
+        peer_id_str: &str,
+    ) -> Result<MessagingSnapshot, String> {
+        let trimmed = peer_id_str.trim();
+        let target_peer =
+            PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
+        let target_peer_str = target_peer.to_string();
+        {
+            let guard = self.inner.lock().await;
+            let is_accepted = guard
+                .messaging
+                .lock()
+                .map(|r| r.is_accepted_contact(&target_peer_str))
+                .unwrap_or(false);
+            if !is_accepted {
+                return Err("Peer is not an accepted contact.".to_string());
+            }
+        }
+        self.ensure_direct_messaging_connection(target_peer, &target_peer_str)
+            .await?;
+
+        let cmd_tx = {
+            let guard = self.inner.lock().await;
+            guard.command_tx.clone()
+        };
+        if let Some(tx) = cmd_tx {
+            let (ptx, prx) = oneshot::channel();
+            if tx
+                .send(SwarmCommand::PromoteDirectMessagingPeer {
+                    peer_id: target_peer,
+                    reply: ptx,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), prx).await;
+            }
+        }
+        Ok(self.messaging_snapshot().await)
     }
 
     pub async fn send_contact_request(
@@ -2109,7 +2617,7 @@ impl NetworkManager {
             PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
         let target_peer_str = target_peer.to_string();
 
-        let (command_tx, request_id, had_prior_history, messaging_arc, now_ms) = {
+        {
             let guard = self.inner.lock().await;
             if guard.state != NodeLifecycleState::Running {
                 return Err(NetworkError::NodeNotRunning.to_string());
@@ -2117,22 +2625,36 @@ impl NetworkManager {
             if guard.local_peer_id.as_deref() == Some(target_peer_str.as_str()) {
                 return Err("Cannot add your own local identity as a contact.".to_string());
             }
+            let reg = guard
+                .messaging
+                .lock()
+                .map_err(|_| "Messaging state unavailable.".to_string())?;
+            if let Some(existing) = reg.contacts.get(&target_peer_str) {
+                if existing.status == ContactStatus::Accepted {
+                    return Err("Peer is already an accepted contact.".to_string());
+                }
+                if existing.status == ContactStatus::PendingIncoming {
+                    return Err(
+                        "This peer already sent you an incoming contact request. Accept or reject it from Requests."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        // Automatically resolve routes, dial directly (or DCUtR hole-punch), and verify PeerId via Noise!
+        self.ensure_direct_messaging_connection(target_peer, &target_peer_str)
+            .await?;
+
+        let (command_tx, request_id, had_prior_history, messaging_arc, now_ms) = {
+            let guard = self.inner.lock().await;
+            if guard.state != NodeLifecycleState::Running {
+                return Err(NetworkError::NodeNotRunning.to_string());
+            }
             let command_tx = guard
                 .command_tx
                 .clone()
                 .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
-
-            let is_connected = guard
-                .telemetry
-                .lock()
-                .map(|t| t.active_connections.contains_key(&target_peer_str))
-                .unwrap_or(false);
-            if !is_connected {
-                return Err(
-                    "Peer is offline or not directly connected. Connect directly with this peer first to deliver a contact request."
-                        .to_string(),
-                );
-            }
 
             let now_ms = current_epoch_ms();
             let mut reg = guard
@@ -2198,32 +2720,30 @@ impl NetworkManager {
             PeerId::from_str(trimmed).map_err(|_| "Invalid SHADOWSHARE Peer ID.".to_string())?;
         let target_peer_str = target_peer.to_string();
 
-        let (command_tx, request_id, messaging_arc) = {
+        let request_id = {
             let guard = self.inner.lock().await;
             if guard.state != NodeLifecycleState::Running {
                 return Err(NetworkError::NodeNotRunning.to_string());
-            }
-            let command_tx = guard
-                .command_tx
-                .clone()
-                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
-            let is_connected = guard
-                .telemetry
-                .lock()
-                .map(|t| t.active_connections.contains_key(&target_peer_str))
-                .unwrap_or(false);
-            if !is_connected {
-                return Err(
-                    "Peer is currently offline. Reconnect directly to confirm contact acceptance."
-                        .to_string(),
-                );
             }
             let reg = guard
                 .messaging
                 .lock()
                 .map_err(|_| "Messaging state unavailable.".to_string())?;
             let (_, req_id) = reg.prepare_accept_incoming(&target_peer_str)?;
-            (command_tx, req_id, Arc::clone(&guard.messaging))
+            req_id
+        };
+
+        // Ensure direct Noise-authenticated TCP connection is open (or dial automatically if closed).
+        self.ensure_direct_messaging_connection(target_peer, &target_peer_str)
+            .await?;
+
+        let (command_tx, messaging_arc) = {
+            let guard = self.inner.lock().await;
+            let command_tx = guard
+                .command_tx
+                .clone()
+                .ok_or_else(|| NetworkError::NodeNotRunning.to_string())?;
+            (command_tx, Arc::clone(&guard.messaging))
         };
 
         let now_ms = current_epoch_ms();
@@ -2249,6 +2769,17 @@ impl NetworkManager {
             Ok(Ok(Ok(()))) => {
                 if let Ok(mut reg) = messaging_arc.lock() {
                     reg.complete_accept_incoming(&target_peer_str, current_epoch_ms())?;
+                }
+                let (ptx, prx) = oneshot::channel();
+                if command_tx
+                    .send(SwarmCommand::PromoteDirectMessagingPeer {
+                        peer_id: target_peer,
+                        reply: ptx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), prx).await;
                 }
                 Ok(self.messaging_snapshot().await)
             }
@@ -2278,7 +2809,10 @@ impl NetworkManager {
                 && guard
                     .telemetry
                     .lock()
-                    .map(|t| t.active_connections.contains_key(&target_peer_str))
+                    .map(|t| {
+                        t.active_connections.contains_key(&target_peer_str)
+                            || t.direct_messaging_peers.contains(&target_peer_str)
+                    })
                     .unwrap_or(false);
             (guard.command_tx.clone(), is_connected, req_id_opt)
         };
@@ -2331,7 +2865,10 @@ impl NetworkManager {
                 && guard
                     .telemetry
                     .lock()
-                    .map(|t| t.active_connections.contains_key(&target_peer_str))
+                    .map(|t| {
+                        t.active_connections.contains_key(&target_peer_str)
+                            || t.direct_messaging_peers.contains(&target_peer_str)
+                    })
                     .unwrap_or(false);
             (guard.command_tx.clone(), is_connected)
         };
@@ -2380,7 +2917,10 @@ impl NetworkManager {
             let is_connected = guard
                 .telemetry
                 .lock()
-                .map(|t| t.active_connections.contains_key(&target_peer_str))
+                .map(|t| {
+                    t.active_connections.contains_key(&target_peer_str)
+                        || t.direct_messaging_peers.contains(&target_peer_str)
+                })
                 .unwrap_or(false);
             if !is_connected {
                 return Err(
@@ -2574,6 +3114,7 @@ fn start_signaling_for_dcutr(
     peer_id: PeerId,
     signaling_addrs: Vec<Multiaddr>,
     dcutr_punch_timeout: Duration,
+    require_connection_approval: bool,
     event_type: &str,
     reason: String,
     pending_dials: &mut HashMap<PeerId, PendingDialAttempt>,
@@ -2612,6 +3153,7 @@ fn start_signaling_for_dcutr(
                 peer_id,
                 PendingDialAttempt {
                     current_dial_id: dial_conn_id,
+                    require_connection_approval,
                     phase: DialPhase::SignalingForDcutr {
                         dcutr_deadline: Instant::now() + dcutr_punch_timeout,
                     },
@@ -2663,6 +3205,21 @@ fn maybe_start_post_dcutr_approval(
         }
         if let Some(reply) = pending.reply {
             let _ = reply.send(Err(msg));
+        }
+        return;
+    }
+
+    if !pending.require_connection_approval {
+        if let Ok(mut t) = telemetry.lock() {
+            let conn_str = pending.direct_conn_id.to_string();
+            t.unapproved_connections.insert(
+                conn_str,
+                (peer_str.clone(), pending.direct_addr.clone()),
+            );
+            t.clear_peer_unreachable(&peer_str);
+        }
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(Ok(()));
         }
         return;
     }
@@ -2869,6 +3426,122 @@ fn publish_signed_presence(
     }
 }
 
+fn collect_local_presence_candidates(
+    telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
+    signaling_circuits: &HashMap<PeerId, Multiaddr>,
+    allow_private: bool,
+) -> Vec<Multiaddr> {
+    let mut candidates = Vec::new();
+    if let Ok(t) = telemetry.lock() {
+        for raw in &t.public_addresses {
+            if let Ok(ma) = raw.parse::<Multiaddr>() {
+                if !candidates.contains(&ma) {
+                    candidates.push(ma);
+                }
+            }
+        }
+        if allow_private {
+            for raw in &t.listening_addresses {
+                if let Ok(ma) = raw.parse::<Multiaddr>() {
+                    if !is_relayed_multiaddr(&ma) && !candidates.contains(&ma) {
+                        candidates.push(ma);
+                    }
+                }
+            }
+        }
+    }
+    for circ in signaling_circuits.values() {
+        if !candidates.contains(circ) {
+            candidates.push(circ.clone());
+        }
+    }
+    candidates
+}
+
+fn broadcast_presence_status(
+    swarm: &mut Swarm<ShadowBehaviour>,
+    keypair: &Keypair,
+    telemetry: &Arc<StdMutex<RuntimeTelemetry>>,
+    signaling_circuits: &HashMap<PeerId, Multiaddr>,
+    presence_peers: &HashSet<PeerId>,
+    bootstrap_peers: &[(PeerId, Multiaddr)],
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+    status: PresenceStatus,
+    allow_private: bool,
+) -> Vec<OutboundRequestId> {
+    let candidates = if status == PresenceStatus::Online {
+        collect_local_presence_candidates(telemetry, signaling_circuits, allow_private)
+    } else {
+        Vec::new()
+    };
+    let ttl_secs = if status == PresenceStatus::Online {
+        GLOBAL_PRESENCE_TTL_SECS
+    } else {
+        0
+    };
+    let Ok(envelope) = sign_presence_envelope(
+        keypair,
+        &candidates,
+        status,
+        ttl_secs,
+        current_epoch_ms(),
+        allow_private,
+    ) else {
+        return Vec::new();
+    };
+
+    let mut targets: Vec<PeerId> = presence_peers.iter().copied().collect();
+    for (boot_pid, _) in bootstrap_peers {
+        if !targets.contains(boot_pid) && swarm.is_connected(boot_pid) {
+            targets.push(*boot_pid);
+        }
+    }
+
+    let mut sent_ids = Vec::new();
+    for peer_id in targets {
+        if swarm.is_connected(&peer_id)
+            && !peer_has_open_signaling(&peer_id, relayed_connections, raw_peer_connections)
+            && find_open_direct_connection(&peer_id, relayed_connections, raw_peer_connections)
+                .is_some()
+        {
+            let rid = swarm
+                .behaviour_mut()
+                .presence
+                .send_request(&peer_id, PresenceWire::Announce { envelope: envelope.clone() });
+            sent_ids.push(rid);
+        }
+    }
+    sent_ids
+}
+
+fn sync_presence_directories(
+    swarm: &mut Swarm<ShadowBehaviour>,
+    presence_peers: &HashSet<PeerId>,
+    bootstrap_peers: &[(PeerId, Multiaddr)],
+    relayed_connections: &HashSet<ConnectionId>,
+    raw_peer_connections: &HashMap<PeerId, Vec<(ConnectionId, String)>>,
+) {
+    let mut targets: Vec<PeerId> = presence_peers.iter().copied().collect();
+    for (boot_pid, _) in bootstrap_peers {
+        if !targets.contains(boot_pid) && swarm.is_connected(boot_pid) {
+            targets.push(*boot_pid);
+        }
+    }
+    for peer_id in targets {
+        if swarm.is_connected(&peer_id)
+            && !peer_has_open_signaling(&peer_id, relayed_connections, raw_peer_connections)
+            && find_open_direct_connection(&peer_id, relayed_connections, raw_peer_connections)
+                .is_some()
+        {
+            swarm
+                .behaviour_mut()
+                .presence
+                .send_request(&peer_id, PresenceWire::FetchDirectory { limit: 200 });
+        }
+    }
+}
+
 fn extract_relay_peer_from_circuit(addr: &Multiaddr) -> Option<PeerId> {
     let mut last_peer: Option<PeerId> = None;
     for proto in addr.iter() {
@@ -2917,6 +3590,13 @@ async fn run_swarm_loop(
         OutboundRequestId,
         oneshot::Sender<Result<(), String>>,
     > = HashMap::new();
+    let mut pending_presence_replies: HashMap<
+        OutboundRequestId,
+        oneshot::Sender<Result<(), String>>,
+    > = HashMap::new();
+    let mut offline_flush_waiter: Option<(Vec<OutboundRequestId>, oneshot::Sender<()>)> = None;
+    let mut presence_dir = PresenceDirectory::default();
+    let mut presence_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_kad_lookups: HashMap<
         kad::QueryId,
         (PeerId, Instant, oneshot::Sender<Result<(), String>>, bool),
@@ -2929,6 +3609,7 @@ async fn run_swarm_loop(
     let mut nat_punch_established_peers: HashSet<PeerId> = HashSet::new();
     let mut raw_peer_connections: HashMap<PeerId, Vec<(ConnectionId, String)>> = HashMap::new();
     let mut last_presence_publish: Option<Instant> = None;
+    let mut last_directory_sync: Option<Instant> = None;
     let mut pending_closes: Vec<(ConnectionId, Instant)> = Vec::new();
     let mut locally_closed_connections: HashSet<ConnectionId> = HashSet::new();
     let mut locally_disconnected_peers: HashSet<PeerId> = HashSet::new();
@@ -2981,6 +3662,12 @@ async fn run_swarm_loop(
                 for (_, tx) in pending_dm_replies.drain() {
                     let _ = tx.send(Err("Node stopped.".to_string()));
                 }
+                for (_, tx) in pending_presence_replies.drain() {
+                    let _ = tx.send(Err("Node stopped.".to_string()));
+                }
+                if let Some((_, tx)) = offline_flush_waiter.take() {
+                    let _ = tx.send(());
+                }
                 for (_, (_, _, tx, _)) in pending_kad_lookups.drain() {
                     let _ = tx.send(Err("Node stopped during DHT lookup.".to_string()));
                 }
@@ -3026,6 +3713,7 @@ async fn run_swarm_loop(
                                 pid,
                                 addrs,
                                 dcutr_punch_timeout,
+                                attempt.require_connection_approval,
                                 "DirectTimedOutCoordinatingNatTraversal",
                                 "Direct TCP timed out; opening ephemeral signaling channel for DCUtR hole punch".to_string(),
                                 &mut pending_dials,
@@ -3150,7 +3838,7 @@ async fn run_swarm_loop(
                     }
                 }
 
-                // Periodically refresh our signed presence record in Kademlia while internet is active
+                // Periodically refresh our signed presence record in Kademlia & Presence Directory while internet is active
                 if internet_enabled
                     && last_presence_publish.is_none_or(|t| now.saturating_duration_since(t) >= PRESENCE_REPUBLISH_INTERVAL)
                 {
@@ -3161,15 +3849,44 @@ async fn run_swarm_loop(
                         &telemetry,
                         &signaling_circuits,
                     );
+                    let _ = broadcast_presence_status(
+                        &mut swarm,
+                        &keypair,
+                        &telemetry,
+                        &signaling_circuits,
+                        &presence_peers,
+                        &bootstrap_peers,
+                        &relayed_connections,
+                        &raw_peer_connections,
+                        PresenceStatus::Online,
+                        !autonat_only_global_ips,
+                    );
                     last_presence_publish = Some(now);
                 }
+
+                // Periodically sync global online presence directories from connected bootstrap & mesh peers
+                if internet_enabled
+                    && last_directory_sync.is_none_or(|t| now.saturating_duration_since(t) >= DIRECTORY_SYNC_INTERVAL)
+                {
+                    sync_presence_directories(
+                        &mut swarm,
+                        &presence_peers,
+                        &bootstrap_peers,
+                        &relayed_connections,
+                        &raw_peer_connections,
+                    );
+                    last_directory_sync = Some(now);
+                }
+
+                let now_ms_tick = current_epoch_ms();
+                let _ = presence_dir.prune_expired(now_ms_tick);
 
                 // Expire stale mDNS & internet discovered entries (fallback if goodbye packet not supported)
                 if let Ok(mut t) = telemetry.lock() {
                     t.expire_stale_discovered_peers_logged(
                         now,
                         Some(&local_peer_id),
-                        current_epoch_ms(),
+                        now_ms_tick,
                     );
                 }
 
@@ -3264,6 +3981,7 @@ async fn run_swarm_loop(
                         peer_id,
                         direct_addresses,
                         signaling_addresses,
+                        require_connection_approval,
                         reply,
                     } => {
                         let peer_str = peer_id.to_string();
@@ -3271,7 +3989,7 @@ async fn run_swarm_loop(
                             .lock()
                             .ok()
                             .is_some_and(|t| t.active_connections.contains_key(&peer_str));
-                        if already_approved {
+                        if require_connection_approval && already_approved {
                             let _ = reply.send(Err(
                                 NetworkError::DuplicateConnection("Peer is already connected.".to_string()).to_string()
                             ));
@@ -3305,6 +4023,13 @@ async fn run_swarm_loop(
                                 &relayed_connections,
                                 &raw_peer_connections,
                             ) {
+                                if !require_connection_approval {
+                                    if let Ok(mut t) = telemetry.lock() {
+                                        t.clear_peer_unreachable(&peer_str);
+                                    }
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
                                 let req_id = swarm
                                     .behaviour_mut()
                                     .approval
@@ -3365,6 +4090,7 @@ async fn run_swarm_loop(
                                         peer_id,
                                         PendingDialAttempt {
                                             current_dial_id: dial_conn_id,
+                                            require_connection_approval,
                                             phase: DialPhase::DirectFirst {
                                                 signaling_addrs: signaling_addresses,
                                                 direct_deadline,
@@ -3383,6 +4109,7 @@ async fn run_swarm_loop(
                                             peer_id,
                                             signaling_addresses,
                                             dcutr_punch_timeout,
+                                            require_connection_approval,
                                             "DirectFailedCoordinatingNatTraversal",
                                             format!("Direct dial error ({msg}); opening ephemeral signaling for DCUtR"),
                                             &mut pending_dials,
@@ -3418,6 +4145,7 @@ async fn run_swarm_loop(
                                 peer_id,
                                 signaling_addresses,
                                 dcutr_punch_timeout,
+                                require_connection_approval,
                                 "CoordinatingNatTraversalDial",
                                 "Peer has no reachable public TCP address; opening ephemeral DCUtR signaling circuit".to_string(),
                                 &mut pending_dials,
@@ -3837,9 +4565,121 @@ async fn run_swarm_loop(
                                 &telemetry,
                                 &signaling_circuits,
                             );
+                            let _ = broadcast_presence_status(
+                                &mut swarm,
+                                &keypair,
+                                &telemetry,
+                                &signaling_circuits,
+                                &presence_peers,
+                                &bootstrap_peers,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                PresenceStatus::Online,
+                                !autonat_only_global_ips,
+                            );
+                            sync_presence_directories(
+                                &mut swarm,
+                                &presence_peers,
+                                &bootstrap_peers,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                            );
                             last_presence_publish = Some(Instant::now());
+                            last_directory_sync = Some(Instant::now());
                         }
                         let _ = reply.send(Ok(()));
+                    }
+                    SwarmCommand::SyncGlobalPresence { reply } => {
+                        if internet_enabled {
+                            apply_bootstrap_configuration(
+                                &mut swarm,
+                                &telemetry,
+                                true,
+                                &bootstrap_peers,
+                                &mut signaling_listeners,
+                                &mut signaling_circuits,
+                                &mut active_signaling_links,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                &mut locally_closed_connections,
+                            );
+                            publish_signed_presence(
+                                &mut swarm,
+                                &keypair,
+                                &local_peer_id,
+                                &telemetry,
+                                &signaling_circuits,
+                            );
+                            let _ = broadcast_presence_status(
+                                &mut swarm,
+                                &keypair,
+                                &telemetry,
+                                &signaling_circuits,
+                                &presence_peers,
+                                &bootstrap_peers,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                                PresenceStatus::Online,
+                                !autonat_only_global_ips,
+                            );
+                            sync_presence_directories(
+                                &mut swarm,
+                                &presence_peers,
+                                &bootstrap_peers,
+                                &relayed_connections,
+                                &raw_peer_connections,
+                            );
+                            last_presence_publish = Some(Instant::now());
+                            last_directory_sync = Some(Instant::now());
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    SwarmCommand::PublishOfflineNow { reply } => {
+                        let ids = broadcast_presence_status(
+                            &mut swarm,
+                            &keypair,
+                            &telemetry,
+                            &signaling_circuits,
+                            &presence_peers,
+                            &bootstrap_peers,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                            PresenceStatus::Offline,
+                            !autonat_only_global_ips,
+                        );
+                        if ids.is_empty() {
+                            let _ = reply.send(());
+                        } else {
+                            if let Some((_, prev)) = offline_flush_waiter.take() {
+                                let _ = prev.send(());
+                            }
+                            offline_flush_waiter = Some((ids, reply));
+                        }
+                    }
+                    SwarmCommand::PromoteDirectMessagingPeer { peer_id, reply } => {
+                        let promoted = if !peer_has_open_signaling(
+                            &peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                        ) && find_open_direct_connection(
+                            &peer_id,
+                            &relayed_connections,
+                            &raw_peer_connections,
+                        )
+                        .is_some()
+                        {
+                            swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
+                            if let Ok(mut t) = telemetry.lock() {
+                                let ps = peer_id.to_string();
+                                t.direct_messaging_peers.insert(ps.clone());
+                                t.clear_peer_unreachable(&ps);
+                                t.bump_status_version();
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        let _ = reply.send(promoted);
                     }
                     SwarmCommand::SendPeerControl { peer_id, message, reply } => {
                         if peer_has_open_signaling(&peer_id, &relayed_connections, &raw_peer_connections)
@@ -4166,6 +5006,18 @@ async fn run_swarm_loop(
                                         &mut locally_closed_connections,
                                     );
 
+                                    if !attempt.require_connection_approval {
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.unapproved_connections.insert(
+                                                conn_str.clone(),
+                                                (peer_str.clone(), remote_addr.clone()),
+                                            );
+                                            t.clear_peer_unreachable(&peer_str);
+                                        }
+                                        let _ = attempt.reply.send(Ok(()));
+                                        continue;
+                                    }
+
                                     let req_id = swarm
                                         .behaviour_mut()
                                         .approval
@@ -4231,6 +5083,7 @@ async fn run_swarm_loop(
                                         PendingPostDcutrApproval {
                                             direct_conn_id: connection_id,
                                             direct_addr: remote_addr,
+                                            require_connection_approval: attempt.require_connection_approval,
                                             started_at: Instant::now(),
                                             reply: Some(attempt.reply),
                                         },
@@ -4260,6 +5113,17 @@ async fn run_swarm_loop(
                                     None,
                                     now_ms,
                                 );
+                            } else if messaging
+                                .lock()
+                                .map(|reg| reg.is_accepted_contact(&peer_str))
+                                .unwrap_or(false)
+                            {
+                                swarm.behaviour_mut().keepalive.set_approved(peer_id, true);
+                                t.direct_messaging_peers.insert(peer_str.clone());
+                                t.clear_peer_unreachable(&peer_str);
+                                t.unapproved_connections
+                                    .insert(conn_str.clone(), (peer_str.clone(), remote_addr.clone()));
+                                t.bump_status_version();
                             } else {
                                 t.unapproved_connections.insert(conn_str.clone(), (peer_str.clone(), remote_addr.clone()));
                                 if !active_signaling_links
@@ -4329,6 +5193,12 @@ async fn run_swarm_loop(
                             swarm.behaviour_mut().keepalive.set_approved(peer_id, false);
                             swarm.behaviour_mut().file_stream.set_peer_approved(peer_id, false);
                             nat_punch_established_peers.remove(&peer_id);
+                            presence_peers.remove(&peer_id);
+                            if let Ok(mut t) = telemetry.lock() {
+                                if t.direct_messaging_peers.remove(&peer_str) {
+                                    t.bump_status_version();
+                                }
+                            }
 
                             let is_infra = telemetry
                                 .lock()
@@ -4527,6 +5397,7 @@ async fn run_swarm_loop(
                                             pid,
                                             addrs,
                                             dcutr_punch_timeout,
+                                            attempt.require_connection_approval,
                                             "DirectFailedCoordinatingNatTraversal",
                                             format!("Direct TCP failed ({msg}); opening ephemeral signaling circuit for DCUtR"),
                                             &mut pending_dials,
@@ -5207,15 +6078,28 @@ async fn run_swarm_loop(
                                 request_id: _,
                             } => {
                                 let peer_str = peer.to_string();
-                                let is_approved = telemetry
+                                let has_direct_noise_link = telemetry
                                     .lock()
-                                    .map(|t| t.active_connections.contains_key(&peer_str))
-                                    .unwrap_or(false);
-                                if !is_approved {
+                                    .map(|t| {
+                                        t.active_connections.contains_key(&peer_str)
+                                            || t.direct_messaging_peers.contains(&peer_str)
+                                    })
+                                    .unwrap_or(false)
+                                    || (!peer_has_open_signaling(
+                                        &peer,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                    ) && find_open_direct_connection(
+                                        &peer,
+                                        &relayed_connections,
+                                        &raw_peer_connections,
+                                    )
+                                    .is_some());
+                                if !has_direct_noise_link {
                                     let _ = swarm.behaviour_mut().direct_messaging.send_response(
                                         channel,
                                         DirectMessageAck::Rejected {
-                                            reason: "Unauthorized: peer connection is not approved locally."
+                                            reason: "Unauthorized: direct Noise-authenticated peer connection is required."
                                                 .to_string(),
                                         },
                                     );
@@ -5223,6 +6107,7 @@ async fn run_swarm_loop(
                                 }
 
                                 let now_ms = current_epoch_ms();
+                                let mut promote_keepalive = false;
                                 let ack = match request {
                                     DirectMessageWire::ContactRequest {
                                         request_id,
@@ -5246,22 +6131,35 @@ async fn run_swarm_loop(
                                         accepted,
                                         reason: _,
                                         sent_at_ms: _,
-                                    } => messaging
-                                        .lock()
-                                        .map(|mut reg| {
-                                            reg.receive_contact_response(
-                                                &peer_str,
-                                                &request_id,
-                                                accepted,
-                                                now_ms,
-                                            )
-                                        })
-                                        .unwrap_or_else(|_| DirectMessageAck::Rejected {
-                                            reason: "Messaging state unavailable.".to_string(),
-                                        }),
+                                    } => {
+                                        let ack = messaging
+                                            .lock()
+                                            .map(|mut reg| {
+                                                reg.receive_contact_response(
+                                                    &peer_str,
+                                                    &request_id,
+                                                    accepted,
+                                                    now_ms,
+                                                )
+                                            })
+                                            .unwrap_or_else(|_| DirectMessageAck::Rejected {
+                                                reason: "Messaging state unavailable.".to_string(),
+                                            });
+                                        if accepted && matches!(ack, DirectMessageAck::Accepted { .. }) {
+                                            promote_keepalive = true;
+                                        }
+                                        ack
+                                    }
                                     DirectMessageWire::ContactRemoved { sent_at_ms: _ } => {
                                         if let Ok(mut reg) = messaging.lock() {
                                             reg.receive_contact_removed(&peer_str);
+                                        }
+                                        if let Ok(mut t) = telemetry.lock() {
+                                            t.direct_messaging_peers.remove(&peer_str);
+                                            if !t.active_connections.contains_key(&peer_str) {
+                                                swarm.behaviour_mut().keepalive.set_approved(peer, false);
+                                            }
+                                            t.bump_status_version();
                                         }
                                         DirectMessageAck::Accepted { message_id: None }
                                     }
@@ -5269,21 +6167,35 @@ async fn run_swarm_loop(
                                         message_id,
                                         body,
                                         sent_at_ms,
-                                    } => messaging
-                                        .lock()
-                                        .map(|mut reg| {
-                                            reg.receive_text_message(
-                                                &peer_str,
-                                                &message_id,
-                                                &body,
-                                                sent_at_ms,
-                                                now_ms,
-                                            )
-                                        })
-                                        .unwrap_or_else(|_| DirectMessageAck::Rejected {
-                                            reason: "Messaging state unavailable.".to_string(),
-                                        }),
+                                    } => {
+                                        let ack = messaging
+                                            .lock()
+                                            .map(|mut reg| {
+                                                reg.receive_text_message(
+                                                    &peer_str,
+                                                    &message_id,
+                                                    &body,
+                                                    sent_at_ms,
+                                                    now_ms,
+                                                )
+                                            })
+                                            .unwrap_or_else(|_| DirectMessageAck::Rejected {
+                                                reason: "Messaging state unavailable.".to_string(),
+                                            });
+                                        if matches!(ack, DirectMessageAck::Accepted { .. }) {
+                                            promote_keepalive = true;
+                                        }
+                                        ack
+                                    }
                                 };
+                                if promote_keepalive {
+                                    swarm.behaviour_mut().keepalive.set_approved(peer, true);
+                                    if let Ok(mut t) = telemetry.lock() {
+                                        t.direct_messaging_peers.insert(peer_str.clone());
+                                        t.clear_peer_unreachable(&peer_str);
+                                        t.bump_status_version();
+                                    }
+                                }
                                 let _ = swarm
                                     .behaviour_mut()
                                     .direct_messaging
@@ -5313,6 +6225,133 @@ async fn run_swarm_loop(
                     )) => {
                         if let Some(tx) = pending_dm_replies.remove(&request_id) {
                             let _ = tx.send(Err(format!("Direct messaging failed: {error}")));
+                        }
+                    }
+                    SwarmEvent::Behaviour(ShadowBehaviourEvent::Presence(
+                        request_response::Event::Message {
+                            peer,
+                            connection_id,
+                            message,
+                        },
+                    )) => {
+                        if relayed_connections.contains(&connection_id) {
+                            locally_closed_connections.insert(connection_id);
+                            let _ = swarm.close_connection(connection_id);
+                            continue;
+                        }
+                        let now_ms = current_epoch_ms();
+                        let allow_private = !autonat_only_global_ips;
+                        match message {
+                            request_response::Message::Request {
+                                request,
+                                channel,
+                                ..
+                            } => {
+                                let ack = match request {
+                                    PresenceWire::Announce { envelope } => {
+                                        match presence_dir.ingest(&envelope, now_ms, allow_private) {
+                                            Ok(verified) if verified.peer_id == peer => {
+                                                if let Ok(mut t) = telemetry.lock() {
+                                                    t.apply_directory_presence(
+                                                        verified,
+                                                        Some(&local_peer_id),
+                                                        Instant::now(),
+                                                        now_ms,
+                                                        allow_private,
+                                                    );
+                                                }
+                                                PresenceAck::Stored
+                                            }
+                                            Ok(_) => PresenceAck::Rejected {
+                                                reason: "Sender PeerId does not match signed presence PeerId."
+                                                    .to_string(),
+                                            },
+                                            Err(err) => PresenceAck::Rejected { reason: err },
+                                        }
+                                    }
+                                    PresenceWire::FetchDirectory { limit } => {
+                                        let mut entries =
+                                            presence_dir.export_active(now_ms, limit.min(200));
+                                        if internet_enabled {
+                                            let candidates = collect_local_presence_candidates(
+                                                &telemetry,
+                                                &signaling_circuits,
+                                                allow_private,
+                                            );
+                                            if let Ok(local_env) = sign_presence_envelope(
+                                                &keypair,
+                                                &candidates,
+                                                PresenceStatus::Online,
+                                                GLOBAL_PRESENCE_TTL_SECS,
+                                                now_ms,
+                                                allow_private,
+                                            ) {
+                                                entries.push(local_env);
+                                            }
+                                        }
+                                        PresenceAck::Directory { entries }
+                                    }
+                                };
+                                let _ = swarm.behaviour_mut().presence.send_response(channel, ack);
+                            }
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            } => {
+                                if let Some((ref ids, _)) = offline_flush_waiter {
+                                    if ids.contains(&request_id) {
+                                        if let Some((_, tx)) = offline_flush_waiter.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                }
+                                if let Some(tx) = pending_presence_replies.remove(&request_id) {
+                                    match response {
+                                        PresenceAck::Rejected { reason } => {
+                                            let _ = tx.send(Err(reason));
+                                        }
+                                        _ => {
+                                            let _ = tx.send(Ok(()));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let PresenceAck::Directory { entries } = response {
+                                    for raw_env in entries {
+                                        if let Ok(verified) = presence_dir.ingest(
+                                            &raw_env,
+                                            now_ms,
+                                            allow_private,
+                                        ) {
+                                            if let Ok(mut t) = telemetry.lock() {
+                                                t.apply_directory_presence(
+                                                    verified,
+                                                    Some(&local_peer_id),
+                                                    Instant::now(),
+                                                    now_ms,
+                                                    allow_private,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SwarmEvent::Behaviour(ShadowBehaviourEvent::Presence(
+                        request_response::Event::OutboundFailure {
+                            request_id, error, ..
+                        },
+                    )) => {
+                        if let Some((ref ids, _)) = offline_flush_waiter {
+                            if ids.contains(&request_id) {
+                                if let Some((_, tx)) = offline_flush_waiter.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                        if let Some(tx) = pending_presence_replies.remove(&request_id) {
+                            let _ = tx.send(Err(format!("Presence sync failed: {error}")));
                         }
                     }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::FileStream(fs_event)) => match fs_event {
@@ -5547,8 +6586,8 @@ async fn run_swarm_loop(
                     }
                     SwarmEvent::Behaviour(ShadowBehaviourEvent::Identify(identify::Event::Received {
                         peer_id,
+                        connection_id,
                         info,
-                        ..
                     })) => {
                         let accepted_public = telemetry
                             .lock()
@@ -5585,6 +6624,46 @@ async fn run_swarm_loop(
                                         signaling_listeners.insert(peer_id, lid);
                                     }
                                 }
+                            }
+                        }
+
+                        if !relayed_connections.contains(&connection_id)
+                            && info
+                                .protocols
+                                .iter()
+                                .any(|p| p == &StreamProtocol::new(GLOBAL_PRESENCE_PROTOCOL))
+                        {
+                            presence_peers.insert(peer_id);
+                            if internet_enabled
+                                && swarm.is_connected(&peer_id)
+                                && !peer_has_open_signaling(
+                                    &peer_id,
+                                    &relayed_connections,
+                                    &raw_peer_connections,
+                                )
+                            {
+                                let candidates = collect_local_presence_candidates(
+                                    &telemetry,
+                                    &signaling_circuits,
+                                    !autonat_only_global_ips,
+                                );
+                                if let Ok(env) = sign_presence_envelope(
+                                    &keypair,
+                                    &candidates,
+                                    PresenceStatus::Online,
+                                    GLOBAL_PRESENCE_TTL_SECS,
+                                    current_epoch_ms(),
+                                    !autonat_only_global_ips,
+                                ) {
+                                    swarm
+                                        .behaviour_mut()
+                                        .presence
+                                        .send_request(&peer_id, PresenceWire::Announce { envelope: env });
+                                }
+                                swarm
+                                    .behaviour_mut()
+                                    .presence
+                                    .send_request(&peer_id, PresenceWire::FetchDirectory { limit: 200 });
                             }
                         }
 
@@ -5825,6 +6904,7 @@ async fn run_swarm_loop(
                                         PendingPostDcutrApproval {
                                             direct_conn_id: conn_id,
                                             direct_addr,
+                                            require_connection_approval: attempt.require_connection_approval,
                                             started_at: Instant::now(),
                                             reply: Some(attempt.reply),
                                         },
@@ -6043,6 +7123,7 @@ async fn run_swarm_loop(
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Approval(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::PeerControl(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::DirectMessaging(_))
+                    | SwarmEvent::Behaviour(ShadowBehaviourEvent::Presence(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Keepalive(_))
                     | SwarmEvent::Behaviour(ShadowBehaviourEvent::Kad(_))
                     | _ => {}
@@ -6961,6 +8042,7 @@ mod tests {
         relay: relay::Behaviour,
         autonat: autonat::Behaviour,
         kad: kad::Behaviour<kad::store::MemoryStore>,
+        presence: request_response::json::Behaviour<PresenceWire, PresenceAck>,
     }
 
     async fn spawn_test_infra_server() -> (PeerId, Multiaddr, oneshot::Sender<()>, JoinHandle<()>) {
@@ -6990,6 +8072,14 @@ mod tests {
             },
         );
 
+        let presence = request_response::json::Behaviour::new(
+            [(
+                StreamProtocol::new(GLOBAL_PRESENCE_PROTOCOL),
+                libp2p::request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default().with_request_timeout(Duration::from_secs(10)),
+        );
+
         let behaviour = TestInfraServerBehaviour {
             identify: identify::Behaviour::new(
                 identify::Config::new("/shadowshare/0.1.0".to_string(), key.public())
@@ -6999,7 +8089,9 @@ mod tests {
             relay: relay::Behaviour::new(pid, relay_cfg),
             autonat,
             kad,
+            presence,
         };
+        let mut presence_dir = PresenceDirectory::default();
 
         let mut swarm = SwarmBuilder::with_existing_identity(key)
             .with_tokio()
@@ -7044,6 +8136,33 @@ mod tests {
                                             swarm.behaviour_mut().kad.add_address(&peer_id, strip_trailing_p2p(&a));
                                         }
                                     }
+                                }
+                            }
+                            SwarmEvent::Behaviour(TestInfraServerBehaviourEvent::Presence(
+                                request_response::Event::Message { peer, message, .. },
+                            )) => {
+                                let now_ms = current_epoch_ms();
+                                if let request_response::Message::Request {
+                                    request, channel, ..
+                                } = message
+                                {
+                                    let ack = match request {
+                                        PresenceWire::Announce { envelope } => {
+                                            match presence_dir.ingest(&envelope, now_ms, probe_loopback_autonat) {
+                                                Ok(v) if v.peer_id == peer => PresenceAck::Stored,
+                                                Ok(_) => PresenceAck::Rejected {
+                                                    reason: "PeerId mismatch".to_string(),
+                                                },
+                                                Err(e) => PresenceAck::Rejected { reason: e },
+                                            }
+                                        }
+                                        PresenceWire::FetchDirectory { limit } => {
+                                            PresenceAck::Directory {
+                                                entries: presence_dir.export_active(now_ms, limit.min(200)),
+                                            }
+                                        }
+                                    };
+                                    let _ = swarm.behaviour_mut().presence.send_response(channel, ack);
                                 }
                             }
                             _ => {}
@@ -8144,5 +9263,242 @@ mod tests {
 
         node_a.stop().await;
         node_b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stage07a1_auto_discovery_one_click_request_messaging_offline_and_unreachable() {
+        use crate::messaging::state::{
+            ContactStatus, GlobalPeerPresenceStatus, MessageDeliveryStatus,
+        };
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "shadowshare_s07a1_global_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let dir_a = test_dir.join("node_a");
+        let dir_b = test_dir.join("node_b");
+        let dir_c = test_dir.join("node_c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let (boot_pid, boot_addr, boot_stop, boot_handle) = spawn_test_infra_server().await;
+        let boot_addr_str = boot_addr.to_string();
+
+        let (id_a, peer_a_str) = create_test_identity();
+        let (id_b, peer_b_str) = create_test_identity();
+        let (_id_c, peer_c_str) = create_test_identity();
+
+        let node_a = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            dir_a.clone(),
+            true,
+            Duration::from_millis(150),
+        );
+        let node_b = NetworkManager::with_stage26_config(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            dir_b.clone(),
+            true,
+            Duration::from_millis(150),
+        );
+        node_a
+            .configure_bootstrap_storage(dir_a.join("bootstrap_peers.json"))
+            .await;
+        node_a
+            .configure_bootstrap_peers(vec![boot_addr_str.clone()])
+            .await
+            .unwrap();
+        node_b
+            .configure_bootstrap_peers(vec![boot_addr_str.clone()])
+            .await
+            .unwrap();
+
+        // Start internet presence WITHOUT calling LAN mDNS or manual connect_to_peer
+        node_b.enable_internet_connectivity(&id_b).await.unwrap();
+        node_a.enable_internet_connectivity(&id_a).await.unwrap();
+
+        // Wait until signaling circuit reservations are established on both nodes
+        let wait_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let gp_a = node_a.refresh_global_presence().await.unwrap();
+            let gp_b = node_b.refresh_global_presence().await.unwrap();
+            let a_ready = gp_a.bootstrap_peers.iter().any(|b| b.signaling_ready);
+            let b_ready = gp_b.bootstrap_peers.iter().any(|b| b.signaling_ready);
+            if a_ready && b_ready && gp_a.peers.iter().any(|p| p.peer_id == peer_b_str) {
+                break;
+            }
+            if Instant::now() >= wait_deadline {
+                panic!(
+                    "Nodes did not discover each other via global presence directory: gp_a={gp_a:?}, gp_b={gp_b:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        // Verify bootstrap persistence across restart
+        let persisted_boot = std::fs::read_to_string(dir_a.join("bootstrap_peers.json")).unwrap();
+        assert!(persisted_boot.contains(&boot_pid.to_string()));
+
+        // Global presence must show B as Online (NOT Connected yet!) without leaking raw IP in display_label
+        let gp_a = node_a.global_presence_snapshot().await;
+        let peer_b_entry = gp_a
+            .peers
+            .iter()
+            .find(|p| p.peer_id == peer_b_str)
+            .expect("Node B must be discovered in Global Online Users");
+        assert_eq!(peer_b_entry.status, GlobalPeerPresenceStatus::Online);
+        assert!(!peer_b_entry.display_label.contains("127.0.0.1"));
+
+        // Inject punch candidates for behind-NAT loopback DCUtR simulation, then do ONE-CLICK Contact Request
+        node_b.inject_dcutr_listen_port_for_test().await;
+        node_a.inject_dcutr_listen_port_for_test().await;
+
+        let req_snap = node_a
+            .send_contact_request(&peer_b_str, None)
+            .await
+            .expect("One-click contact request must resolve route, authenticate Noise, and deliver");
+        assert!(req_snap
+            .contacts
+            .iter()
+            .any(|c| c.peer_id == peer_b_str && c.status == ContactStatus::PendingOutgoing));
+
+        // Node B must NEVER auto-trust Node A
+        let msg_b_pending = node_b.messaging_snapshot().await;
+        assert!(msg_b_pending
+            .contacts
+            .iter()
+            .any(|c| c.peer_id == peer_a_str && c.status == ContactStatus::PendingIncoming));
+
+        // Explicit accept promotes both to Connected + Accepted
+        let acc_b = node_b
+            .accept_contact_request(&peer_a_str)
+            .await
+            .expect("Explicit acceptance must succeed");
+        assert!(acc_b
+            .contacts
+            .iter()
+            .any(|c| c.peer_id == peer_a_str && c.status == ContactStatus::Accepted && c.is_online));
+
+        // Check Global Online Users now accurately shows Peer B as Connected on Node A
+        let gp_a_conn = node_a.global_presence_snapshot().await;
+        assert_eq!(
+            gp_a_conn
+                .peers
+                .iter()
+                .find(|p| p.peer_id == peer_b_str)
+                .unwrap()
+                .status,
+            GlobalPeerPresenceStatus::Connected
+        );
+
+        // Bidirectional private messaging over Noise works immediately
+        let sent_ab = node_a
+            .send_direct_message(&peer_b_str, "Global discovery message A->B".to_string())
+            .await
+            .expect("A->B message must deliver");
+        assert_eq!(
+            sent_ab.messages_by_peer[&peer_b_str][0].delivery_status,
+            MessageDeliveryStatus::Delivered
+        );
+        let sent_ba = node_b
+            .send_direct_message(&peer_a_str, "Reply B->A".to_string())
+            .await
+            .expect("B->A message must deliver");
+        assert_eq!(sent_ba.messages_by_peer[&peer_a_str].len(), 2);
+
+        // Graceful shutdown publishes signed Offline so Node A's next sync sees B removed
+        node_b.stop().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let gp_after_stop = node_a.refresh_global_presence().await.unwrap();
+        assert!(
+            !gp_after_stop.peers.iter().any(|p| p.peer_id == peer_b_str),
+            "Graceful shutdown Offline goodbye must remove Node B from active directory"
+        );
+
+        // Unreachable peer handling:
+        // (1) Completely offline Peer C not in relay returns a clear unreachable/reachability error
+        let err_c = node_a
+            .send_contact_request(&peer_c_str, None)
+            .await
+            .expect_err("Unreachable Peer C must fail honestly");
+        assert!(
+            err_c.to_lowercase().contains("could not reach")
+                || err_c.to_lowercase().contains("unreachable"),
+            "Unexpected error message for unreachable peer: {err_c}"
+        );
+
+        // (2) Discovered Online peer whose direct TCP port is closed transitions cleanly to Unreachable
+        let key_d = Keypair::generate_ed25519();
+        let peer_d = key_d.public().to_peer_id();
+        let peer_d_str = peer_d.to_string();
+        let closed_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_sock.local_addr().unwrap().port();
+        drop(closed_sock);
+        let closed_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{closed_port}").parse().unwrap();
+        node_a.inject_discovered_peer_for_test(peer_d, closed_addr).await;
+
+        let err_d = node_a
+            .send_contact_request(&peer_d_str, None)
+            .await
+            .expect_err("Peer with closed direct port must fail honestly");
+        assert!(!err_d.is_empty());
+        let gp_unreach = node_a.global_presence_snapshot().await;
+        let peer_d_entry = gp_unreach
+            .peers
+            .iter()
+            .find(|p| p.peer_id == peer_d_str)
+            .expect("Peer D should stay visible cleanly as Unreachable");
+        assert_eq!(peer_d_entry.status, GlobalPeerPresenceStatus::Unreachable);
+
+        node_a.stop().await;
+        let _ = boot_stop.send(());
+        let _ = boot_handle.await;
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn stage07a1_runtime_telemetry_expires_stale_directory_entry_after_crash() {
+        use crate::network::internet::{PresenceStatus, sign_presence_envelope, verify_directory_presence};
+
+        let key_remote = Keypair::generate_ed25519();
+        let peer_remote = key_remote.public().to_peer_id();
+        let peer_remote_str = peer_remote.to_string();
+        let now_ms = current_epoch_ms();
+        let env_bytes = sign_presence_envelope(
+            &key_remote,
+            &[],
+            PresenceStatus::Online,
+            2,
+            now_ms,
+            false,
+        )
+        .unwrap();
+        let verified = verify_directory_presence(&env_bytes, now_ms, false).unwrap();
+
+        let mut telemetry = RuntimeTelemetry::default();
+        let now = Instant::now();
+        assert!(telemetry.apply_directory_presence(verified, None, now, now_ms, false));
+        assert!(telemetry.discovered_peers.contains_key(&peer_remote_str));
+
+        // Before TTL elapses: peer remains online
+        let early = telemetry.expire_stale_discovered_peers_logged(
+            now + Duration::from_secs(1),
+            None,
+            now_ms + 1_000,
+        );
+        assert!(early.is_empty());
+        assert!(telemetry.discovered_peers.contains_key(&peer_remote_str));
+
+        // After TTL elapses without refresh (simulating crash): peer automatically disappears
+        let expired = telemetry.expire_stale_discovered_peers_logged(
+            now + Duration::from_secs(3),
+            None,
+            now_ms + 3_000,
+        );
+        assert_eq!(expired, vec![peer_remote_str.clone()]);
+        assert!(!telemetry.discovered_peers.contains_key(&peer_remote_str));
     }
 }

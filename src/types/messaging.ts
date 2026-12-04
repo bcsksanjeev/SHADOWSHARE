@@ -1,3 +1,8 @@
+import type {
+  InfrastructurePeerStatus,
+  PeerDiscoverySource,
+} from "./network";
+
 export type ContactStatus =
   | "PendingOutgoing"
   | "PendingIncoming"
@@ -42,4 +47,37 @@ export interface MessagingSnapshot {
   totalUnreadCount: number;
   storageStatus: string;
   securityGuarantee: string;
+}
+
+export type GlobalPeerPresenceStatus =
+  | "Online"
+  | "Connecting"
+  | "Connected"
+  | "Unreachable";
+
+export interface GlobalOnlinePeerInfo {
+  peerId: string;
+  displayLabel: string;
+  status: GlobalPeerPresenceStatus;
+  contactStatus: ContactStatus | null;
+  discoverySource: PeerDiscoverySource;
+  firstSeenAtMs: number;
+  lastSeenAtMs: number;
+  expiresAtMs: number | null;
+  reachableViaDirectAddr: boolean;
+  natSignalingAvailable: boolean;
+  statusDetail: string;
+}
+
+export interface GlobalPresenceSnapshot {
+  localPeerId: string | null;
+  nodeRunning: boolean;
+  localPresenceActive: boolean;
+  autoPresenceError: string | null;
+  bootstrapConnectedCount: number;
+  bootstrapConfiguredCount: number;
+  bootstrapPeers: InfrastructurePeerStatus[];
+  onlineUserCount: number;
+  peers: GlobalOnlinePeerInfo[];
+  natLimitationNote: string;
 }

@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::network::state::{InfrastructurePeerStatus, PeerDiscoverySource};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContactStatus {
     PendingOutgoing,
@@ -131,4 +133,43 @@ pub struct MessagingSnapshot {
     pub total_unread_count: u32,
     pub storage_status: String,
     pub security_guarantee: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlobalPeerPresenceStatus {
+    Online,
+    Connecting,
+    Connected,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalOnlinePeerInfo {
+    pub peer_id: String,
+    pub display_label: String,
+    pub status: GlobalPeerPresenceStatus,
+    pub contact_status: Option<ContactStatus>,
+    pub discovery_source: PeerDiscoverySource,
+    pub first_seen_at_ms: u64,
+    pub last_seen_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub reachable_via_direct_addr: bool,
+    pub nat_signaling_available: bool,
+    pub status_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalPresenceSnapshot {
+    pub local_peer_id: Option<String>,
+    pub node_running: bool,
+    pub local_presence_active: bool,
+    pub auto_presence_error: Option<String>,
+    pub bootstrap_connected_count: usize,
+    pub bootstrap_configured_count: usize,
+    pub bootstrap_peers: Vec<InfrastructurePeerStatus>,
+    pub online_user_count: usize,
+    pub peers: Vec<GlobalOnlinePeerInfo>,
+    pub nat_limitation_note: String,
 }

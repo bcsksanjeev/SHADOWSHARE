@@ -17,6 +17,31 @@ pub use super::mdns_discovery::{MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL, ShadowMdns
 pub const APPROVAL_PROTOCOL: &str = "/shadowshare/connection-approval/1.0.0";
 pub const PEER_CONTROL_PROTOCOL: &str = "/shadowshare/peer-control/1.0.0";
 pub const DIRECT_MESSAGE_PROTOCOL: &str = "/shadowshare/direct-message/1.0.0";
+pub const GLOBAL_PRESENCE_PROTOCOL: &str = "/shadowshare/presence/1.0.0";
+
+fn default_presence_fetch_limit() -> usize {
+    200
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PresenceWire {
+    Announce {
+        envelope: Vec<u8>,
+    },
+    FetchDirectory {
+        #[serde(default = "default_presence_fetch_limit")]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum PresenceAck {
+    Stored,
+    Directory { entries: Vec<Vec<u8>> },
+    Rejected { reason: String },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +149,7 @@ pub struct ShadowBehaviour {
     pub approval: request_response::json::Behaviour<ApprovalRequest, ApprovalResponse>,
     pub peer_control: request_response::json::Behaviour<PeerControlMessage, PeerControlAck>,
     pub direct_messaging: request_response::json::Behaviour<DirectMessageWire, DirectMessageAck>,
+    pub presence: request_response::json::Behaviour<PresenceWire, PresenceAck>,
     pub file_stream: FileStreamBehaviour,
     pub keepalive: ApprovedKeepAliveBehaviour,
 }
@@ -199,6 +225,14 @@ impl ShadowBehaviour {
             request_response::Config::default().with_request_timeout(Duration::from_secs(15)),
         );
 
+        let presence = request_response::json::Behaviour::new(
+            [(
+                StreamProtocol::new(GLOBAL_PRESENCE_PROTOCOL),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default().with_request_timeout(Duration::from_secs(10)),
+        );
+
         let ping_config = ping::Config::default()
             .with_interval(Duration::from_secs(15))
             .with_timeout(Duration::from_secs(20));
@@ -214,6 +248,7 @@ impl ShadowBehaviour {
             approval,
             peer_control,
             direct_messaging,
+            presence,
             file_stream: FileStreamBehaviour::new(),
             keepalive: ApprovedKeepAliveBehaviour::new(),
         })
